@@ -498,7 +498,7 @@ projects:
 ```
 
 Each path must exist, be a git repository and contain a `CLAUDE.md`. A broken file structure fails
-every command; a bad folder or task table only marks that project (⚠️ in `projects`) (D19).
+every command; a bad folder or task table only marks that project (⚠️ in `projects`) (D25).
 
 Task table: the first table under a heading containing "Task table". Columns are matched by name in
 any order: `#`, `Task`, `Model`, `Effort` (required), `Advisor`, `Prompt id`, `Depends` (optional);
