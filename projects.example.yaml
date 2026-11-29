@@ -1,0 +1,9 @@
+# Copy to ~/.config/ctc/projects.yaml and use your own paths.
+# The format is a draft until the project registry is built.
+projects:
+  - name: example
+    path: /path/to/example-project
+    aliases: [ex]
+    timeout_minutes: 90
+  - name: another
+    path: /path/to/another-project

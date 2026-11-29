@@ -1,0 +1,20 @@
+# systemd *user* unit template.
+# 1. Copy to ~/.config/systemd/user/ctc.service
+# 2. Replace /path/to/claude-telegram-control, and check the uv path (`which uv`).
+# 3. systemctl --user daemon-reload && systemctl --user enable --now ctc
+# The unit's PATH must include `claude`, or set CLAUDE_BIN to its full path.
+[Unit]
+Description=Claude Telegram Control
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/claude-telegram-control
+ExecStart=%h/.local/bin/uv run python -m ctc
+Restart=on-failure
+RestartSec=10
+# Exit code 2 means bad configuration: restarting will not help.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target
