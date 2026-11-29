@@ -201,6 +201,11 @@ def test_allowlist_ignored_only_for_untrusted_folders_with_rules(tmp_path, monke
     assert not allowlist_ignored(project, config)  # no Claude config: unknown, no warning
     config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": False}}}))
     assert allowlist_ignored(project, config)
+    # Regression: no warning when allowed_tools (--allowedTools) already carries every rule.
+    covered = Project(name="p", path=folder, allowed_tools=["Bash(ls)", "Bash(pwd)"])
+    assert not allowlist_ignored(covered, config)
+    partly = Project(name="p", path=folder, allowed_tools=["Bash(pwd)"])
+    assert allowlist_ignored(partly, config)
     config.write_text(json.dumps({"projects": {}}))
     assert allowlist_ignored(project, config)
     config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": True}}}))

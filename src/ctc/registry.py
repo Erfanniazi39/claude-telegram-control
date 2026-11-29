@@ -218,12 +218,15 @@ def claude_config_file() -> Path:
 def allowlist_ignored(project: Project, config_file: Path | None = None) -> bool:
     """True when the project's `.claude/settings.json` has allow rules that Claude Code will
     ignore because the folder was never trusted (verified: headless runs then deny every rule).
+    Rules also listed in the project's `allowed_tools` are passed on the command line and work
+    without trust, so they don't count.
 
     Any read or parse problem gives False: this only drives a warning.
     """
     try:
         settings = json.loads((project.path / ".claude" / "settings.json").read_text("utf-8"))
-        if not (settings.get("permissions") or {}).get("allow"):
+        rules = (settings.get("permissions") or {}).get("allow")
+        if not rules or all(rule in project.allowed_tools for rule in rules):
             return False
         config = json.loads((config_file or claude_config_file()).read_text("utf-8"))
     except (OSError, ValueError, AttributeError):
