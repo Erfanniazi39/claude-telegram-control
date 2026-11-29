@@ -38,11 +38,10 @@ All live in `src/ctc/`. One asyncio event loop; the runner uses `asyncio.create_
 | `config.py` | 01 | Settings from env / `~/.config/ctc/.env` (exists). |
 | `runner.py` | 03 | Build the `claude` command line, run it, parse the stream, classify the outcome. No DB, no Telegram. |
 | `bot.py` | 04 | Telegram application, owner filter, command parsing, reply-to tracking. |
-| `registry.py` | 05 | Load `projects.yaml`; parse a project's CLAUDE.md task table → `(no, title, model, effort, depends)`. |
+| `registry.py` | 05 | Load `projects.yaml`; parse a project's CLAUDE.md task table → `(number, title, model, effort, advisor, prompt_id, depends)`. |
 | `db.py` + `migrations/*.sql` | 06 | SQLite connection, migrations, typed queries. |
 | `worker.py` | 06 | The scheduling loop and the state machine (§3). |
 | `notifier.py` | 04/06 | Message formats (§9), splitting, redaction and sending. |
-| `projects.py` | 04 | Temporary `projects.yaml` loader for single runs; `registry.py` replaces it. |
 | `answers.py` | 07 | Questions list, answer parsing, building resume prompts. |
 | `retry.py` | 08 | Backoff and limit-wait policy (§7). |
 
@@ -483,18 +482,28 @@ Revisit only if the plan changes (e.g. Max) and with a per-project lock, never t
 
 ## 11. Projects and permissions
 
-`projects.yaml` (task 05 finalises the format):
+`projects.yaml` (re-read on every command; unknown keys are rejected):
 
 ```yaml
 projects:
   - name: example
     path: /path/to/example-project
     aliases: [ex]
+    default_model: sonnet      # used when a task's Model cell is empty
+    default_effort: medium     # used when a task's Effort cell is empty
     timeout_minutes: 90        # wall-clock limit per launch
     max_turns: 300             # --max-turns guard
     permission_mode: acceptEdits   # or manual
     allowed_tools: []          # extra --allowedTools rules, optional
 ```
+
+Each path must exist, be a git repository and contain a `CLAUDE.md`. A broken file structure fails
+every command; a bad folder or task table only marks that project (⚠️ in `projects`) (D19).
+
+Task table: the first table under a heading containing "Task table". Columns are matched by name in
+any order: `#`, `Task`, `Model`, `Effort` (required), `Advisor`, `Prompt id`, `Depends` (optional);
+others are ignored. Models normalise to `opus`/`sonnet`/`haiku`. Any bad row rejects the whole table,
+and `run` refuses a task that isn't in it.
 
 The allowlist lives primarily in each project's own `.claude/settings.json` (`permissions.allow`), so
 interactive and headless runs behave the same. `allowed_tools` in `projects.yaml` adds rules for CTC runs

@@ -4,9 +4,9 @@ A self-hosted Telegram bot that runs [Claude Code](https://docs.claude.com/en/do
 tasks headless (`claude -p`) in any registered project, with each task's model and effort, and
 reports the result back to Telegram.
 
-> **Status: early development.** The bot can run one task at a time. There is no queue yet, no
-> task-table parsing (model and effort come from `projects.yaml`) and no way to answer a task's
-> questions from Telegram.
+> **Status: early development.** The bot can run one task at a time, with the model and effort from
+> the project's task table. There is no queue yet and no way to answer a task's questions from
+> Telegram.
 
 ## Why
 
@@ -73,7 +73,11 @@ In your private chat with the bot (plain text or `/slash`):
 | `ping` | Alive check |
 | `help` | Command list |
 | `status` | Current run, last tool and recent results |
+| `projects` | Registered projects with their task counts |
+| `tasks <project>` | The task table: number, title, model and effort |
 | `run <project> <N>` | Run `claude -p "run task NN"` in that project's folder |
+
+Each project needs a "Task table" heading in its `CLAUDE.md`; see `projects.example.yaml`.
 
 Behind a proxy, set `HTTPS_PROXY` (or `ALL_PROXY`) in the environment; the systemd unit needs it
 as an `Environment=` line.

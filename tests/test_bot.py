@@ -82,7 +82,15 @@ class Harness:
 def make_harness(tmp_path):
     apps = []
     project = tmp_path / "proj"
-    project.mkdir()
+    (project / ".git").mkdir(parents=True)
+    (project / "CLAUDE.md").write_text(
+        "## Task table\n"
+        "| # | Task | Model | Effort |\n"
+        "|---|---|---|---|\n"
+        "| 01 | First | | |\n"
+        "| 02 | Second | Opus 5.5 | high |\n"
+        "| 03 | Third | Sonnet | medium |\n"
+    )
     projects = tmp_path / "projects.yaml"
     projects.write_text(f"projects:\n  - name: demo\n    path: {project}\n    aliases: [d]\n")
     wrapper = tmp_path / "claude"
@@ -142,6 +150,8 @@ def blocking_run():
         ("/start abc", Command("help")),
         ("STATUS", Command("status")),
         ("run demo 8", Command("run", "demo", 8)),
+        ("/projects", Command("projects")),
+        ("tasks demo", Command("tasks", "demo")),
         ("/run Demo 08", Command("run", "Demo", 8)),
     ],
 )
@@ -157,6 +167,9 @@ def test_parse(text, expected):
         ("/", "Unknown"),
         ("", "Unknown"),
         ("run", "Usage"),
+        ("tasks", "Usage"),
+        ("tasks a b", "Usage"),
+        ("projects x", "Unknown"),
         ("run demo", "Usage"),
         ("run demo 0", "Usage"),
         ("run demo 1000", "Usage"),
@@ -266,6 +279,40 @@ async def test_unknown_project_and_missing_file(make_harness, blocking_run):
     assert harness.sent[0] == "Unknown project: nope. Known: demo"
     assert harness.sent[1].startswith("⛔ projects file not found")
     assert harness.bot.current is None
+
+
+async def test_projects_and_tasks_reload_on_every_command(make_harness, blocking_run):
+    harness = await make_harness(run=blocking_run)
+    await harness.say("projects")
+    await harness.say("tasks d")
+    assert harness.sent[0] == "Projects:\ndemo (d) · 3 tasks"
+    assert harness.sent[1] == (
+        "demo:\n01 · First · Sonnet·medium\n02 · Second · Opus·high\n03 · Third · Sonnet·medium"
+    )
+
+    claude_md = harness.bot.settings.ctc_projects_file.parent / "proj" / "CLAUDE.md"
+    claude_md.write_text("# no table\n")
+    await harness.say("projects")
+    await harness.say("tasks demo")
+    await harness.say("run demo 1")
+    assert "demo (d) · ⚠️ CLAUDE.md has no heading" in harness.sent[2]
+    assert harness.sent[3].startswith("⛔ demo: CLAUDE.md has no heading")
+    assert harness.sent[4] == harness.sent[3]
+    assert harness.bot.run_handle is None
+
+
+async def test_run_uses_the_rows_model_and_effort(make_harness, blocking_run):
+    harness = await make_harness(run=blocking_run)
+    await harness.say("run demo 9")
+    assert harness.sent[-1] == "⛔ demo has no task 09. Send: tasks demo"
+    assert harness.bot.run_handle is None
+    await harness.say("run demo 2")
+    await asyncio.sleep(0)
+    await harness.say("status")
+    assert harness.sent[-1].startswith("Running demo · Task 02 · Opus · high")
+    blocking_run.release.set()
+    await harness.finish_run()
+    assert [(s.model, s.effort) for s in blocking_run.specs] == [("opus", "high")]
 
 
 async def test_crash_and_failed_send_release_the_slot(make_harness):

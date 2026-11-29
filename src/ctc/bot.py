@@ -36,7 +36,14 @@ from ctc.notifier import (
     start_message,
     task_label,
 )
-from ctc.projects import Project, ProjectsError, find_project, load_projects
+from ctc.registry import (
+    Project,
+    ProjectsError,
+    TaskTableError,
+    find_project,
+    load_projects,
+    load_tasks,
+)
 from ctc.runner import RunOutcome, RunSpec, describe_tool, run_task
 
 log = logging.getLogger("ctc.bot")
@@ -48,20 +55,23 @@ HELP_TEXT = """Commands (plain text or /slash):
 ping — alive check
 help — this list
 status — current run and last results
-run <project> <N> — run task N of a project"""
+run <project> <N> — run task N of a project
+projects — registered projects and their task counts
+tasks <project> — a project's task table"""
 
 # --- command parsing ----------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Command:
-    name: str  # ping | help | status | run | error
+    name: str  # ping | help | status | run | projects | tasks | error
     project: str = ""
     task: int = 0
     error: str = ""
 
 
 _RUN_USAGE = "Usage: run <project> <N>, for example: run example 3"
+_TASKS_USAGE = "Usage: tasks <project>, for example: tasks example"
 
 
 def parse_command(text: str) -> Command:
@@ -75,8 +85,12 @@ def parse_command(text: str) -> Command:
     args = words[1:]
     if verb == "start":  # Telegram sends /start (sometimes with a payload) on first contact
         return Command("help")
-    if verb in ("ping", "help", "status") and not args:
+    if verb in ("ping", "help", "status", "projects") and not args:
         return Command(verb)
+    if verb == "tasks":
+        if len(args) != 1:
+            return Command("error", error=_TASKS_USAGE)
+        return Command("tasks", project=args[0])
     if verb != "run":
         return unknown
     if len(args) >= 2 and re.fullmatch(r"\d+(?:\s*[-,]\s*\d*)+", " ".join(args[1:])):
@@ -93,6 +107,8 @@ def parse_command(text: str) -> Command:
 class ActiveRun:
     project: Project
     task: int
+    model: str
+    effort: str
     session_id: str
     started: float
     last_tool: str | None = None
@@ -103,6 +119,14 @@ class ActiveRun:
 
 
 RunFunction = Callable[..., Awaitable[RunOutcome]]
+
+
+def _lookup(projects: list[Project], name: str) -> Project | str:
+    """The project, or the reply saying it's unknown."""
+    if project := find_project(projects, name):
+        return project
+    known = ", ".join(p.name for p in projects)
+    return f"Unknown project: {name[:40]}. Known: {known}"
 
 
 class CtcBot:
@@ -172,6 +196,10 @@ class CtcBot:
             await self.notifier.send(HELP_TEXT)
         elif command.name == "status":
             await self.notifier.send(self.status_text())
+        elif command.name == "projects":
+            await self.notifier.send(self.projects_text())
+        elif command.name == "tasks":
+            await self.notifier.send(self.tasks_text(command.project))
         elif command.name == "run":
             refusal = self.start_run(command.project, command.task)
             if refusal:
@@ -190,7 +218,7 @@ class CtcBot:
             lines = ["Idle."]
         else:
             lines = [
-                f"Running {run.label} · {run.project.model.capitalize()} · {run.project.effort}"
+                f"Running {run.label} · {run.model.capitalize()} · {run.effort}"
                 f" · {format_duration(time.monotonic() - run.started)}"
             ]
             if run.last_tool:
@@ -198,6 +226,43 @@ class CtcBot:
         if self.recent:
             lines.append("Recent:")
             lines.extend(self.recent)
+        return "\n".join(lines)
+
+    # --- registry (re-read on every command) ----------------------------------------------------
+
+    def projects_text(self) -> str:
+        try:
+            projects = load_projects(self.settings.ctc_projects_file)
+        except ProjectsError as exc:
+            return f"⛔ {exc}"
+        lines = ["Projects:"]
+        for project in projects:
+            aliases = f" ({', '.join(project.aliases)})" if project.aliases else ""
+            try:
+                count = len(load_tasks(project))
+                detail = f"{count} task{'' if count == 1 else 's'}"
+            except TaskTableError as exc:
+                detail = f"⚠️ {exc}"
+            lines.append(f"{project.name}{aliases} · {detail}")
+        return "\n".join(lines)
+
+    def tasks_text(self, name: str) -> str:
+        try:
+            project = _lookup(load_projects(self.settings.ctc_projects_file), name)
+        except ProjectsError as exc:
+            return f"⛔ {exc}"
+        if isinstance(project, str):
+            return project
+        try:
+            tasks = load_tasks(project)
+        except TaskTableError as exc:
+            return f"⛔ {project.name}: {exc}"
+        lines = [f"{project.name}:"]
+        lines.extend(
+            f"{t.number:02d} · {t.title} · "
+            f"{t.model_for(project).capitalize()}·{t.effort_for(project)}"
+            for t in tasks
+        )
         return "\n".join(lines)
 
     # --- running --------------------------------------------------------------------------------
@@ -213,17 +278,24 @@ class CtcBot:
             projects = load_projects(self.settings.ctc_projects_file)
         except ProjectsError as exc:
             return f"⛔ {exc}"
-        project = find_project(projects, name)
-        if project is None:
-            known = ", ".join(p.name for p in projects)
-            return f"Unknown project: {name[:40]}. Known: {known}"
+        project = _lookup(projects, name)
+        if isinstance(project, str):
+            return project
+        try:
+            tasks = load_tasks(project)
+        except TaskTableError as exc:
+            return f"⛔ {project.name}: {exc}"
+        row = next((t for t in tasks if t.number == task), None)
+        if row is None:
+            return f"⛔ {project.name} has no task {task:02d}. Send: tasks {project.name}"
 
+        model, effort = row.model_for(project), row.effort_for(project)
         session_id = str(uuid.uuid4())
         spec = RunSpec(
             project_dir=project.path,
             prompt=f"run task {task:02d}",
-            model=project.model,
-            effort=project.effort,
+            model=model,
+            effort=effort,
             session_id=session_id,
             timeout_s=project.timeout_s,
             max_turns=project.max_turns,
@@ -231,7 +303,7 @@ class CtcBot:
             allowed_tools=project.allowed_tools,
             claude_bin=self.settings.claude_bin,
         )
-        run = ActiveRun(project, task, session_id, time.monotonic())
+        run = ActiveRun(project, task, model, effort, session_id, time.monotonic())
         self.current, self._run_spec = run, spec
         self.run_handle = asyncio.create_task(self._execute(run, spec))
         self.run_handle.add_done_callback(self._run_finished)

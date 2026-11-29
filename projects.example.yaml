@@ -1,12 +1,13 @@
-# Copy to ~/.config/ctc/projects.yaml and use your own paths.
-# The format is a draft until the project registry is built.
-# `model` and `effort` are temporary: they will come from each project's task table.
+# Copy to ~/.config/ctc/projects.yaml and use your own paths. Re-read on every command.
+# Each path must be a git repository with a CLAUDE.md. Tasks come from the table under its
+# "Task table" heading: columns `#`, `Task`, `Model`, `Effort`, optional `Advisor`,
+# `Prompt id`, `Depends`.
 projects:
   - name: example
     path: /path/to/example-project
     aliases: [ex]
-    model: sonnet          # default sonnet
-    effort: medium         # low|medium|high|xhigh|max, default medium
+    default_model: sonnet    # for empty Model cells: opus|sonnet|haiku, default sonnet
+    default_effort: medium   # for empty Effort cells: low|medium|high|xhigh|max, default medium
     timeout_minutes: 90
   - name: another
     path: /path/to/another-project
