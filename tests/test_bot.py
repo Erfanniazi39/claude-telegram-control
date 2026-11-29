@@ -206,6 +206,55 @@ def test_application_builds_with_a_proxy_in_the_environment(monkeypatch, url):
     build_application(settings, Redactor(TOKEN, OWNER))
 
 
+async def test_http_timeouts_allow_a_slow_proxy_but_keep_the_short_pool_timeout():
+    from ctc.bot import HTTP_TIMEOUT_S, _http_request
+
+    request = _http_request(1)
+    timeout = request._client.timeout
+    assert timeout.connect == timeout.read == timeout.write == HTTP_TIMEOUT_S >= 20
+    assert timeout.pool == 1.0
+    await request.shutdown()
+
+
+async def test_polling_recovers_after_the_proxy_drops_a_tunnel(monkeypatch):
+    """Regression: a dropped proxy tunnel leaked the only getUpdates connection forever."""
+    from telegram import Bot
+    from telegram.error import NetworkError, TimedOut
+
+    from ctc.bot import _http_request
+
+    connects = 0
+
+    async def proxy(reader, writer):  # accepts CONNECT, then hangs up without a response
+        nonlocal connects
+        connects += 1
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.1)
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{port}")
+    request = _http_request(1)
+    bot = Bot(TOKEN, request=_http_request(1), get_updates_request=request)
+    async with server:
+        await request.initialize()
+        errors = []
+        for _ in range(6):
+            with pytest.raises(NetworkError) as info:
+                await asyncio.wait_for(bot.get_updates(timeout=0), 10)
+            errors.append(isinstance(info.value, TimedOut))
+        await request.shutdown()
+    # Without the rebuild: one real attempt, then pool timeouts forever (connects == 1).
+    # With it: a pool timeout is always followed by a real attempt through the proxy.
+    assert not any(a and b for a, b in zip(errors, errors[1:], strict=False))
+    assert connects == 3
+
+
 # --- access control -----------------------------------------------------------------------------
 
 

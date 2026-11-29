@@ -6,6 +6,7 @@ TODO(06): the in-memory run slot and result history move to the SQLite queue and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -15,7 +16,9 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
+import httpx
 from telegram import Update
+from telegram.error import TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -372,11 +375,40 @@ def proxy_from_env(env: Mapping[str, str]) -> str | None:
     return None
 
 
+class SelfHealingRequest(HTTPXRequest):
+    """HTTPXRequest that replaces its httpx client when the connection pool is stuck.
+
+    Behind an HTTP proxy, a tunnel the proxy drops mid-request is never returned to httpcore's
+    pool. With the one-connection getUpdates pool, every later poll then fails with a pool timeout,
+    which PTB retries silently (DEBUG level) forever: the bot stays up but goes deaf. A pool
+    timeout here means the pool is broken, so a fresh client is built and the next retry works.
+    """
+
+    async def do_request(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        try:
+            return await super().do_request(*args, **kwargs)
+        except TimedOut as err:
+            if isinstance(err.__cause__, httpx.PoolTimeout):
+                log.warning("Telegram connection pool stuck; rebuilding the HTTP client")
+                old, self._client = self._client, self._build_client()
+                with contextlib.suppress(Exception):
+                    await old.aclose()
+            raise
+
+
+# PTB's 5 s defaults are too short behind a proxy: a new tunnel plus TLS took ~7.5 s in the field.
+# The pool timeout stays at PTB's 1 s: SelfHealingRequest relies on it to spot a stuck pool.
+HTTP_TIMEOUT_S = 30.0
+
+
 def _http_request(pool_size: int) -> HTTPXRequest:
     # trust_env=False: otherwise httpx parses ALL_PROXY itself and fails on `socks://`.
-    return HTTPXRequest(
+    return SelfHealingRequest(
         connection_pool_size=pool_size,
         proxy=proxy_from_env(os.environ),
+        connect_timeout=HTTP_TIMEOUT_S,
+        read_timeout=HTTP_TIMEOUT_S,
+        write_timeout=HTTP_TIMEOUT_S,
         httpx_kwargs={"trust_env": False},
     )
 
