@@ -115,7 +115,8 @@ as an `Environment=` line.
 
 Messages sent while the bot is offline are dropped, so an old `run` never starts later.
 
-A systemd user unit template is in [`deploy/ctc.service`](deploy/ctc.service).
+A systemd user unit template is in [`deploy/ctc.service`](deploy/ctc.service). Start/stop, logs,
+where state lives and how to reset a stuck job: [`docs/operations.md`](docs/operations.md).
 
 ## Development
 

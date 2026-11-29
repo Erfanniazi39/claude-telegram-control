@@ -1,4 +1,5 @@
 import pytest
+from harness import make_harness  # noqa: F401  (fixture shared by test_bot and e2e)
 
 
 @pytest.fixture(autouse=True)

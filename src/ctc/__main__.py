@@ -1,8 +1,11 @@
 """Entry point: `python -m ctc`."""
 
 import argparse
+import fcntl
 import logging
+import os
 import sys
+from pathlib import Path
 
 from telegram.error import InvalidToken
 
@@ -11,6 +14,7 @@ from ctc.bot import build_application
 from ctc.config import ConfigError, Settings, load_settings
 from ctc.notifier import RedactingFormatter, Redactor
 
+LOCK_FILE = "ctc.lock"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
@@ -23,10 +27,33 @@ def setup_logging(redactor: Redactor) -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+def lock_instance(data_dir: Path) -> int | None:
+    """Take the one-bot-per-data-directory lock. Returns the open file descriptor (the lock
+    lasts as long as it stays open), or None if another bot holds it.
+
+    Without it a second bot would "recover" the first one's running job at startup and kill its
+    claude process."""
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(data_dir / LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def run_bot(settings: Settings) -> int:
     redactor = Redactor(settings.telegram_bot_token.get_secret_value(), settings.allowed_user_id)
     setup_logging(redactor)
     log = logging.getLogger("ctc")
+    lock = lock_instance(settings.ctc_data_dir)
+    if lock is None:
+        print(
+            f"Another ctc is already running with data directory {settings.ctc_data_dir}.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         app, _ = build_application(settings, redactor)
         log.info("ctc %s polling (messages sent while offline are dropped)", __version__)
@@ -37,6 +64,11 @@ def run_bot(settings: Settings) -> int:
     except InvalidToken:
         print("Configuration error: Telegram rejected TELEGRAM_BOT_TOKEN.", file=sys.stderr)
         return 2
+    except Exception:  # through the redacting formatter, not Python's raw traceback printer
+        log.exception("ctc crashed")
+        return 1
+    finally:
+        os.close(lock)
     return 0
 
 

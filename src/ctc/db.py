@@ -6,7 +6,9 @@ All methods are synchronous: each is a few small statements on a local WAL datab
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
 import time
 import uuid
@@ -122,12 +124,22 @@ def task_prompt(task: int) -> str:
     return f"run task {task:02d}"
 
 
+def _owner_only(path: Path) -> None:
+    """The database holds prompts, answers and results: mode 0600. SQLite gives new -wal and
+    -shm files the database's mode; ones left by an older version are tightened here."""
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(f"{path}{suffix}", 0o600)
+
+
 class Store:
     def __init__(self, path: Path | str, clock: Clock = time.time):
         self.path = Path(path)
         self._clock = clock
         if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _owner_only(self.path)
         # isolation_level=None: no implicit transactions; `tx()` opens them explicitly.
         self.conn = sqlite3.connect(str(path), isolation_level=None)
         self.conn.row_factory = sqlite3.Row

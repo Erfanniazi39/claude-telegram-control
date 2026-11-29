@@ -209,3 +209,18 @@ def test_allowlist_ignored_only_for_untrusted_folders_with_rules(tmp_path, monke
     assert not allowlist_ignored(project, config)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     assert claude_config_file() == config
+
+
+@pytest.mark.parametrize(
+    ("cell", "title"),
+    [
+        ('Print "hello"', 'Print "hello"'),
+        ("Fix the 'users'", "Fix the 'users'"),
+        ('"Quoted whole title"', "Quoted whole title"),
+        ("“Curly”", "Curly"),
+    ],
+)
+def test_quotes_inside_a_title_are_kept(cell, title):
+    """Regression: a title ending in a quoted word lost its closing quote."""
+    text = f"## Task table\n| # | Task | Model | Effort |\n|---|---|---|---|\n| 1 | {cell} | | |\n"
+    assert parse_task_table(text)[0].title == title

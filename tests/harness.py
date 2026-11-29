@@ -1,0 +1,220 @@
+"""Shared test harness: a real `Application` and worker, a fake HTTP layer and a fake CLI."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from telegram import Update
+from telegram.error import NetworkError
+from telegram.request import BaseRequest
+
+from ctc.bot import build_application
+from ctc.config import Settings
+from ctc.db import DB_FILE, Store
+from ctc.notifier import Redactor
+
+FAKE = Path(__file__).with_name("fake_claude.py")
+TOKEN = "123456:" + "x" * 35
+OWNER = 4242424
+
+
+class FakeRequest(BaseRequest):
+    def __init__(self):
+        self.sent: list[str] = []
+        self.fail_sends = False
+        self.down = False  # Telegram unreachable: every request fails with a network error
+        self.count = 0  # message ids stay unique when a test clears `sent`
+
+    @property
+    def read_timeout(self):
+        return 1
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        if self.down:
+            raise NetworkError("network is unreachable")
+        if url.endswith("/getMe"):
+            result = {"id": 1, "is_bot": True, "first_name": "ctc", "username": "ctc_bot"}
+        elif url.endswith("/sendMessage"):
+            if self.fail_sends:
+                return 403, b'{"ok": false, "error_code": 403, "description": "Forbidden: no"}'
+            params = request_data.parameters
+            assert params["chat_id"] == OWNER
+            self.sent.append(params["text"])
+            chat = {"id": OWNER, "type": "private"}
+            self.count += 1
+            result = {"message_id": self.count, "date": 0, "chat": chat, "text": "x"}
+        else:
+            raise AssertionError(f"unexpected request {url.rsplit('/', 1)[-1]}")
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+
+class FakeClock:
+    """The store's clock: time only moves when a test says so (no real sleeping)."""
+
+    def __init__(self, t: int = 1_796_100_000):  # before the fake CLI's resetsAt 1796112000
+        self.t = t
+
+    def __call__(self) -> int:
+        return self.t
+
+
+class Harness:
+    def __init__(self, app, bot, request, tmp_path, clock=None):
+        self.app, self.bot, self.request = app, bot, request
+        self.tmp_path = tmp_path
+        self.clock = clock
+        self.update_id = 0
+
+    async def advance(self, seconds: float) -> None:
+        """Move the fake clock, wake the worker and wait until it has nothing it could start."""
+        self.clock.t += seconds
+        self.bot.worker.wake()
+        await self.settle()
+
+    async def say(
+        self, text, *, user=OWNER, chat=None, chat_type="private", key="message", reply_to=None
+    ):
+        self.update_id += 1
+        message = {
+            "message_id": self.update_id,
+            "date": 0,
+            "chat": {"id": chat or user, "type": chat_type},
+            "from": {"id": user, "is_bot": False, "first_name": "u"},
+            "text": text,
+        }
+        if reply_to is not None:  # the id FakeRequest gave that bot message
+            message["reply_to_message"] = {
+                "message_id": reply_to,
+                "date": 0,
+                "chat": message["chat"],
+                "text": "x",
+            }
+        update = Update.de_json({"update_id": self.update_id, key: message}, self.app.bot)
+        await self.app.process_update(update)
+
+    def _idle(self) -> bool:
+        worker = self.bot.worker
+        return worker.current is None and worker.next_runnable() is None
+
+    async def settle(self, timeout: float = 30):
+        """Wait until the worker has nothing it could start (and has sent its messages)."""
+
+        async def wait():
+            while True:
+                if self._idle():
+                    await asyncio.sleep(0.02)  # let a just-woken worker pick its job
+                    if self._idle():
+                        return
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait(), timeout)
+
+    async def running(self, *, pid: bool = False, timeout: float = 20):
+        """Wait until a job runs. With `pid`: until the fake CLI is really going (process group
+        stored and its first tool call seen), so killing it now leaves a started session."""
+
+        async def wait():
+            while True:
+                job = self.bot.store.running_job()
+                current = self.bot.worker.current
+                if current is not None and job and (not pid or (job.pid and current.last_tool)):
+                    return self.bot.store.job(job.id)
+                await asyncio.sleep(0.01)
+
+        return await asyncio.wait_for(wait(), timeout)
+
+    def statuses(self, chain_id: int = 1) -> list[str]:
+        return [j.status for j in self.bot.store.chain_jobs(chain_id)]
+
+    def chain_status(self, chain_id: int = 1) -> str:
+        return self.bot.store.chain(chain_id).status
+
+    def launches(self) -> list[list[str]]:
+        log = self.tmp_path / "fake.log"
+        if not log.exists():
+            return []
+        return [json.loads(line)["argv"] for line in log.read_text().splitlines()]
+
+    def message_id(self, index: int = -1) -> int:
+        """The Telegram id of a message in `sent`."""
+        return self.request.count - len(self.sent) + 1 + index % len(self.sent)
+
+    @property
+    def sent(self):
+        return self.request.sent
+
+
+def arg(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+async def no_sleep(_seconds):
+    pass
+
+
+@pytest.fixture
+async def make_harness(tmp_path, monkeypatch):
+    for name in ("FAKE_CLAUDE_SCENARIO_FILE", "FAKE_CLAUDE_SCENARIO_MAP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_CLAUDE_GATE", str(tmp_path / "gate"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    bots = []
+    project = tmp_path / "proj"
+    (project / ".git").mkdir(parents=True)
+    (project / "CLAUDE.md").write_text(
+        "## Task table\n"
+        "| # | Task | Model | Effort |\n"
+        "|---|---|---|---|\n"
+        "| 01 | First | | |\n"
+        "| 02 | Second | Opus 5.5 | high |\n"
+        "| 03 | Third | Sonnet | medium |\n"
+    )
+    projects = tmp_path / "projects.yaml"
+    projects.write_text(f"projects:\n  - name: demo\n    path: {project}\n    aliases: [d]\n")
+    wrapper = tmp_path / "claude"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
+    wrapper.chmod(0o755)
+
+    async def make(
+        *, start: bool = True, keep_hello: bool = False, clock=None, **kwargs
+    ) -> Harness:
+        settings = Settings(
+            _env_file=None,
+            telegram_bot_token=TOKEN,
+            allowed_user_id=OWNER,
+            ctc_projects_file=projects,
+            ctc_data_dir=tmp_path / "data",
+            claude_bin=str(wrapper),
+        )
+        request = FakeRequest()
+        if clock is not None:
+            kwargs["store"] = Store(tmp_path / "data" / DB_FILE, clock=clock)
+        app, bot = build_application(settings, Redactor(TOKEN, OWNER), request=request, **kwargs)
+        bot.notifier._sleep = no_sleep  # send retries while Telegram is down
+        await app.initialize()
+        bots.append(bot)
+        harness = Harness(app, bot, request, tmp_path, clock)
+        if start:
+            await bot.start()
+            if not keep_hello:
+                request.sent.clear()
+        return harness
+
+    yield make
+    for bot in bots:
+        await bot.worker.stop(15)
+        await bot.notifier.stop()
+        try:
+            bot.store.close()
+        except Exception:
+            pass

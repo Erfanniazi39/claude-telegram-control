@@ -251,9 +251,13 @@ def _cells(line: str) -> list[str]:
 
 
 def _plain(cell: str) -> str:
-    """A cell without Markdown emphasis, code marks, quotes or link targets."""
+    """A cell without Markdown emphasis, code marks, link targets or surrounding quotes. Quotes
+    go only when they wrap the whole cell: `prints "hello"` keeps both."""
     cell = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", cell)
-    return cell.replace("**", "").replace("`", "").strip().strip("\"'“”").strip()
+    cell = cell.replace("**", "").replace("`", "").strip()
+    if len(cell) >= 2 and (cell[0], cell[-1]) in (('"', '"'), ("'", "'"), ("“", "”")):
+        cell = cell[1:-1].strip()
+    return cell
 
 
 def _find_table(text: str) -> list[tuple[int, str]]:
