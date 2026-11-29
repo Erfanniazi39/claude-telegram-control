@@ -4,6 +4,9 @@ Selected with CLAUDE_BIN (through a small wrapper script, see tests/test_runner.
 
 - FAKE_CLAUDE_SCENARIO: which scenario to play (see SCENARIOS below). Default "done".
 - FAKE_CLAUDE_SCENARIO_FILE: JSON file {"scenario": ..., "result": {...}}, overrides it.
+- FAKE_CLAUDE_SCENARIO_MAP: JSON {"<text in the prompt>": "<scenario>"}; the first key found in the
+  -p prompt wins (e.g. {"task 02": "review"}), so one chain can mix outcomes.
+- FAKE_CLAUDE_GATE: file path for the "gate" scenario: it runs until the file exists, then DONE.
 - FAKE_CLAUDE_LOG: file; each call appends {"argv": [...], "env_keys": [...]}.
 """
 
@@ -109,6 +112,9 @@ def main() -> int:
             data = json.load(f)
         scenario = data.get("scenario", scenario)
         custom = data.get("result")
+    if mapping := os.environ.get("FAKE_CLAUDE_SCENARIO_MAP"):
+        prompt = arg(argv, "-p") or ""
+        scenario = next((s for key, s in json.loads(mapping).items() if key in prompt), scenario)
     if path := os.environ.get("FAKE_CLAUDE_LOG"):
         with open(path, "a") as f:
             f.write(json.dumps({"argv": argv, "env_keys": sorted(os.environ)}) + "\n")
@@ -211,6 +217,12 @@ def main() -> int:
         return 0
     elif scenario == "big_line":
         tool_use("Write", {"file_path": "x.txt", "content": "y" * 300_000})
+        structured(argv, ok("DONE"))
+    elif scenario == "gate":
+        tool_use("Bash", {"command": "sleep until the gate opens"})
+        gate = os.environ["FAKE_CLAUDE_GATE"]
+        while not os.path.exists(gate):
+            time.sleep(0.02)
         structured(argv, ok("DONE"))
     elif scenario in ("hang", "hang_ignore_term"):
         if scenario == "hang_ignore_term":

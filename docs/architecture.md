@@ -65,6 +65,7 @@ one, so every job has a chain.
 | `REVIEW` | Run finished and asks the owner questions. Chain paused. | waits for owner |
 | `BLOCKED` | Run can't proceed (denied permission, missing dependency…). Chain paused. | waits for owner |
 | `FAILED` | Run failed (tests, no result, timeout, retries exhausted, config error). Chain paused. | waits for owner |
+| `INTERRUPTED` | Found `RUNNING` at startup (crash or restart mid-run). Chain paused; `continue` resumes the session. Task 06 interim: task 08 turns this into an automatic `RETRY_WAIT`. | waits for owner |
 | `DONE` | Task finished. | yes |
 | `CANCELLED` | Cancelled or skipped by the owner. `cancel_reason` says which. | yes |
 
@@ -80,12 +81,13 @@ one, so every job has a chain.
 | `RUNNING` | `RETRY_WAIT` | Transient error and `attempts < 3` | runner → worker |
 | `RUNNING` | `FAILED` | Transient error and `attempts == 3` (reason `retries exhausted`) | worker |
 | `RUNNING` | `LIMIT_WAIT` | Usage limit detected (§7) | runner → worker |
-| `RUNNING` | `CANCELLED` | `cancel` (reason `cancelled`; process group killed) | bot → worker |
-| `RUNNING` | `RETRY_WAIT` | Found RUNNING at startup (bot crashed or restarted mid-run). `not_before = now` | recovery |
+| `RUNNING` | `CANCELLED` | `cancel` (reason `cancelled`; process group killed). The chain pauses if jobs are left | bot → worker |
+| `RUNNING` | `INTERRUPTED` | Found RUNNING at startup (bot crashed or restarted mid-run); a leftover `claude` group is killed. **Task 06 interim**, until 08 | recovery |
+| `RUNNING` | `RETRY_WAIT` | Found RUNNING at startup. `not_before = now` (**from task 08**) | recovery |
 | `RETRY_WAIT` / `LIMIT_WAIT` | `RUNNING` | `not_before` reached and job is next eligible | worker |
 | `RETRY_WAIT` / `LIMIT_WAIT` | `CANCELLED` | `clear` or `cancel` | bot |
 | `REVIEW` | `QUEUED` | Owner answered all questions (`answer` or reply). Resume prompt carries the answers | bot (07) |
-| `REVIEW` / `BLOCKED` / `FAILED` | `QUEUED` | `continue <chain>`: re-run the same task by resuming its session; `attempts` reset to 0 | bot |
+| `REVIEW` / `BLOCKED` / `FAILED` / `INTERRUPTED` | `QUEUED` | `continue <chain>`: re-run the same task by resuming its session; `attempts` reset to 0 | bot |
 | `REVIEW` / `BLOCKED` / `FAILED` | `CANCELLED` | `skip <p> N` (reason `skipped`); chain resumes with the next job | bot |
 
 `DONE` and `CANCELLED` never change again. A re-run of a DONE task is a new job.
@@ -93,9 +95,11 @@ one, so every job has a chain.
 ### Chain states
 
 `ACTIVE` → `PAUSED` when one of its jobs enters `REVIEW`, `BLOCKED` or `FAILED`.
+`ACTIVE` → `PAUSED` also when its RUNNING job is cancelled and jobs are left (`continue` then runs the rest).
 `PAUSED` → `ACTIVE` on `answer` (all questions), `continue` or `skip`.
 `ACTIVE` → `DONE` when every job is `DONE` or `CANCELLED`.
-Any → `CANCELLED` on `clear` (all its waiting jobs become `CANCELLED`).
+Any → `CANCELLED` on `clear` (all its waiting jobs become `CANCELLED`). A running job finishes, but its
+cleared chain stays `CANCELLED`, so nothing follows it.
 Jobs of a paused chain stay `QUEUED` but are not eligible.
 
 ### Picking the next job
@@ -110,6 +114,11 @@ The worker is idle when no job is RUNNING. Then, unless the global hold (`stop`)
 So chains run in the order they were created, and a chain never runs two jobs at once.
 `stop` lets the RUNNING job finish, then holds; `resume` releases. The hold is stored in `kv` so it
 survives restarts.
+
+**Until task 08 (implemented in task 06):** a transient error ends the job `FAILED` (chain paused); a
+usage limit ends it `FAILED` and sets the hold (`usage limit, resets HH:MM`); an auth or missing-binary
+config error also sets the hold. `resume` releases it. A job's model and effort are copied from the task
+table at enqueue, so later table edits don't change jobs already queued.
 
 ### Session handling (D14)
 
@@ -320,7 +329,9 @@ session with the "interrupted" prompt. After 3 retries → `FAILED` (`retries ex
 
 ### 7.3 Restart recovery
 
-At startup: run migrations; any job in `RUNNING` → `RETRY_WAIT`, `not_before = now`, reason `bot
+Task 06 interim: at startup, any job in `RUNNING` → `INTERRUPTED` (reason `bot restarted`, chain paused,
+leftover `claude` group killed, reported in the 🟢 message); the owner sends `continue <chain>`.
+Target (task 08): at startup: run migrations; any job in `RUNNING` → `RETRY_WAIT`, `not_before = now`, reason `bot
 restarted` (counts as an attempt only if it happens 3 times in a row for the same job); kill a leftover
 process group if its `pid` still runs a `claude` process. Then send
 `🟢 CTC online — N interrupted job(s) recovered, M queued`.
@@ -363,7 +374,7 @@ CREATE TABLE jobs (
   prompt           TEXT    NOT NULL,            -- first-launch prompt, e.g. "run task 08"
   status           TEXT    NOT NULL DEFAULT 'QUEUED'
                    CHECK (status IN ('QUEUED','RUNNING','DONE','REVIEW','BLOCKED','FAILED',
-                                     'RETRY_WAIT','LIMIT_WAIT','CANCELLED')),
+                                     'RETRY_WAIT','LIMIT_WAIT','INTERRUPTED','CANCELLED')),
   session_id       TEXT    NOT NULL UNIQUE,     -- uuid4, chosen at enqueue
   session_started  INTEGER NOT NULL DEFAULT 0,  -- 1 after the first system/init line
   next_prompt      TEXT,                        -- resume prompt for the next launch (NULL = first launch)
@@ -386,6 +397,7 @@ CREATE TABLE jobs (
   UNIQUE (chain_id, position)
 );
 CREATE INDEX jobs_status ON jobs(status);
+CREATE INDEX jobs_project_task ON jobs(project, task_no);   -- for `next`
 CREATE UNIQUE INDEX jobs_one_running ON jobs(status) WHERE status = 'RUNNING';
 
 CREATE TABLE answers (
@@ -422,7 +434,8 @@ CREATE TABLE kv (                               -- small global state
 );
 ```
 
-`jobs_one_running` enforces "one job at a time" in the database itself.
+`jobs_one_running` enforces "one job at a time" in the database itself. Implemented in
+`src/ctc/migrations/0001_init.sql` and `src/ctc/db.py` (task 06).
 
 ## 9. Telegram protocol
 
@@ -437,11 +450,11 @@ Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything e
 | `status` | Current job (task, model, effort, running time, last tool), queue length, paused chains, usage windows, last 3 results | 04 → 06 |
 | `run <p> N` | Run one task | 04 |
 | `run <p> N-M` · `run <p> N,M,K` | Chain. It pauses on REVIEW, BLOCKED or FAILED | 06 |
-| `next <p>` | Run the next unfinished task | 06 |
-| `queue` · `clear` | Show / empty waiting jobs | 06 |
+| `next <p>` | Run the next unfinished task (rule below) | 06 |
+| `queue` · `clear` | Show / empty waiting jobs (`clear` also closes paused chains) | 06 |
 | `stop` · `resume` | Finish the current job, then hold / release the hold | 06 |
 | `cancel` | Kill the current job now | 06 |
-| `continue <chain>` | Resume a paused chain (re-runs the paused task by resuming its session) | 06 |
+| `continue <chain>` | Resume a paused chain (re-runs the paused task by resuming its session); without a number when exactly one chain is paused | 06 |
 | `projects` · `tasks <p>` | List projects / a project's task table | 05 |
 | `questions` | Everything waiting for the owner's input | 07 |
 | `answer <p> N: …` or reply to the ❓ message | Answer, then the task resumes and the chain continues | 07 |
@@ -450,6 +463,15 @@ Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything e
 
 Change from the protocol note: `skip` also works for BLOCKED and FAILED tasks, not only REVIEW
 (same mechanics, one fewer dead end).
+
+`run <p> …` accepts `N`, `N-M`, `N,M,K` and mixes such as `1-3,7` (at most 30 tasks, no repeats); every
+task must exist in the table. One command = one chain. The bot answers `📥 Chain 4: nba 03 → 04 → 05` for
+chains, or when the job has to wait; otherwise ▶️ follows at once.
+
+`next <p>` (D29): the first task in table order after the last task whose newest CTC job is `DONE`,
+skipping tasks that are `DONE`. With no CTC history for the project it refuses and asks for
+`run <p> N` once (it does not guess or spend a run asking the project). If that task already has an
+open job (queued, running or in a paused chain) it says so instead of queueing it twice.
 
 ### Reply formats
 
@@ -462,7 +484,9 @@ Change from the protocol note: `skip` also works for BLOCKED and FAILED tasks, n
 - Usage warning (new): `⚠️ Usage: 7-day window at 76%, resets Tue 11:30`
 - Denials (new, appended to any outcome): `🔐 denied: Bash(docker compose up)`
 - Permission request (P4, task 10): `🔐 nba · Task 08 wants to run: Bash(docker compose up)` + [Allow once] [Deny] [Deny + stop]
-- Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued`
+- Bot restarted: `🟢 CTC online — 1 interrupted job, 3 queued` + one line per interrupted job with `continue <chain>`
+- Chain hints (task 06), appended to outcomes: `Chain 4 paused, 2 more waiting. Send: continue 4 · or clear`,
+  `🏁 Chain 4 done: 3/3 tasks.`; ▶️ shows `chain 4 (2/3)` for chains of more than one task
 
 Messages stay short; the full report lives in the project's tracker task. Every outgoing text goes
 through redaction: the bot token, anything that looks like a key or token (`sk-…`, `ghp_…`,
@@ -508,6 +532,12 @@ and `run` refuses a task that isn't in it.
 The allowlist lives primarily in each project's own `.claude/settings.json` (`permissions.allow`), so
 interactive and headless runs behave the same. `allowed_tools` in `projects.yaml` adds rules for CTC runs
 only.
+
+**Folder trust (verified 2026-11-29):** Claude Code ignores a project's `.claude/settings.json` allow rules
+until the folder has been trusted once interactively (stderr: `Ignoring N permissions.allow entries … this
+workspace has not been trusted`), so a headless run then denies them all. CTC warns when queueing a task
+of such a project (`allowlist_ignored` reads `~/.claude.json` → `projects[<path>].hasTrustDialogAccepted`).
+Onboarding (task 12): open `claude` in the folder once and accept the trust prompt.
 
 Permission mode: **`acceptEdits` by default** (`permission_mode: manual` per project to tighten). Verified:
 in `manual` mode even the `Write` tool is denied without a rule; `acceptEdits` allows file edits and

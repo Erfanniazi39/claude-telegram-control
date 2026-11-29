@@ -4,9 +4,9 @@ A self-hosted Telegram bot that runs [Claude Code](https://docs.claude.com/en/do
 tasks headless (`claude -p`) in any registered project, with each task's model and effort, and
 reports the result back to Telegram.
 
-> **Status: early development.** The bot can run one task at a time, with the model and effort from
-> the project's task table. There is no queue yet and no way to answer a task's questions from
-> Telegram.
+> **Status: early development.** The bot queues tasks and chains across projects in SQLite and runs
+> them one at a time, with the model and effort from each project's task table. There is no way yet
+> to answer a task's questions from Telegram, and no automatic retry after errors or usage limits.
 
 ## Why
 
@@ -72,12 +72,23 @@ In your private chat with the bot (plain text or `/slash`):
 |---|---|
 | `ping` | Alive check |
 | `help` | Command list |
-| `status` | Current run, last tool and recent results |
+| `status` | Current job, last tool, queue length, paused chains, last 3 results |
 | `projects` | Registered projects with their task counts |
 | `tasks <project>` | The task table: number, title, model and effort |
-| `run <project> <N>` | Run `claude -p "run task NN"` in that project's folder |
+| `run <project> <N>` | Queue `claude -p "run task NN"` in that project's folder |
+| `run <project> N-M` · `N,M,K` | Queue a chain; it pauses when a task ends in review, blocked or failed |
+| `next <project>` | Queue the task after the last one CTC saw finish |
+| `queue` · `clear` | Show / remove waiting jobs |
+| `stop` · `resume` | Let the current job finish, then hold / release the hold |
+| `cancel` | Kill the current job |
+| `continue <chain>` | Resume a paused chain (resumes the paused task's session) |
 
 Each project needs a "Task table" heading in its `CLAUDE.md`; see `projects.example.yaml`.
+Open `claude` once in each project folder and accept the trust prompt: until then Claude Code
+ignores the project's `.claude/settings.json` allowlist, and the bot warns about it.
+
+Jobs live in `$CTC_DATA_DIR/ctc.db` and survive a restart. A job that was running when the bot
+stopped is reported as interrupted; send `continue <chain>` to resume it.
 
 Behind a proxy, set `HTTPS_PROXY` (or `ALL_PROXY`) in the environment; the systemd unit needs it
 as an `Environment=` line.

@@ -237,6 +237,7 @@ class _Raw:
 
 
 EventCallback = Callable[[dict], None]
+SpawnCallback = Callable[[int], None]
 
 
 def _handle_line(raw: _Raw, line: bytes, on_event: EventCallback | None) -> None:
@@ -344,6 +345,7 @@ async def _run_once(
     env: dict[str, str],
     cancel: asyncio.Event | None,
     on_event: EventCallback | None,
+    on_spawn: SpawnCallback | None = None,
 ) -> _Raw:
     raw = _Raw()
     log.info("launch (cwd=%s): %s", spec.project_dir, format_argv_for_log(argv))
@@ -360,6 +362,8 @@ async def _run_once(
     except OSError as exc:
         raw.spawn_error = f"{type(exc).__name__}: {exc.strerror or exc}"
         return raw
+    if on_spawn is not None:
+        on_spawn(proc.pid)  # = the process group id (start_new_session)
 
     assert proc.stdout is not None and proc.stderr is not None
     readers = asyncio.gather(
@@ -601,10 +605,12 @@ async def run_task(
     cancel: asyncio.Event | None = None,
     on_event: EventCallback | None = None,
     env: Mapping[str, str] | None = None,
+    on_spawn: SpawnCallback | None = None,
 ) -> RunOutcome:
     """Run one task.
 
-    Set `cancel` to stop it (outcome `cancelled`); `on_event` sees every parsed JSON line.
+    Set `cancel` to stop it (outcome `cancelled`); `on_event` sees every parsed JSON line;
+    `on_spawn` gets the process group id of each launch (the worker stores it for recovery).
     """
     started = time.monotonic()
     problem = _check_spec(spec)
@@ -615,7 +621,7 @@ async def run_task(
 
     child = child_env(env)
     argv = build_argv(spec, prompt=spec.prompt, resume=spec.resume)
-    raw = await _run_once(spec, argv, child, cancel, on_event)
+    raw = await _run_once(spec, argv, child, cancel, on_event, on_spawn)
 
     if (
         spec.resume
@@ -626,7 +632,7 @@ async def run_task(
     ):
         log.warning("resume found no conversation; relaunching once with --session-id")
         argv = build_argv(spec, prompt=spec.original_prompt or spec.prompt, resume=False)
-        raw = await _run_once(spec, argv, child, cancel, on_event)
+        raw = await _run_once(spec, argv, child, cancel, on_event, on_spawn)
 
     outcome = classify(raw, spec)
     outcome.wall_ms = int((time.monotonic() - started) * 1000)

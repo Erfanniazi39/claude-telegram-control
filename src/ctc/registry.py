@@ -5,6 +5,8 @@ Nothing is cached: callers load on every command, so edits apply without a resta
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -205,6 +207,35 @@ def check_project(project: Project) -> str | None:
     except OSError as exc:
         return f"cannot read the project folder ({type(exc).__name__})"
     return None
+
+
+def claude_config_file() -> Path:
+    """Claude Code's global state file (holds per-folder trust)."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(base).expanduser() / ".claude.json" if base else Path.home() / ".claude.json"
+
+
+def allowlist_ignored(project: Project, config_file: Path | None = None) -> bool:
+    """True when the project's `.claude/settings.json` has allow rules that Claude Code will
+    ignore because the folder was never trusted (verified: headless runs then deny every rule).
+
+    Any read or parse problem gives False: this only drives a warning.
+    """
+    try:
+        settings = json.loads((project.path / ".claude" / "settings.json").read_text("utf-8"))
+        if not (settings.get("permissions") or {}).get("allow"):
+            return False
+        config = json.loads((config_file or claude_config_file()).read_text("utf-8"))
+    except (OSError, ValueError, AttributeError):
+        return False
+    folders = config.get("projects") if isinstance(config, dict) else None
+    if not isinstance(folders, dict):
+        return True
+    for key in {str(project.path), str(project.path.resolve())}:
+        entry = folders.get(key)
+        if isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True:
+            return False
+    return True
 
 
 # --- task table ---------------------------------------------------------------------------------

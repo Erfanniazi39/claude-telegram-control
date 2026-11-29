@@ -1,19 +1,16 @@
-"""Telegram application: owner-only filter, command parsing, and one run at a time.
+"""Telegram application: owner-only filter, command parsing, and the queue commands (§9).
 
-TODO(06): the in-memory run slot and result history move to the SQLite queue and worker.
+Commands only write to the SQLite store and wake the worker; the worker runs the jobs.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import os
 import re
 import time
-import uuid
-from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
@@ -30,35 +27,37 @@ from telegram.ext import (
 from telegram.request import BaseRequest, HTTPXRequest
 
 from ctc.config import Settings
-from ctc.notifier import (
-    Notifier,
-    Redactor,
-    format_duration,
-    outcome_label,
-    outcome_message,
-    start_message,
-    task_label,
-)
+from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
+from ctc.notifier import Notifier, Redactor, format_duration, task_label
 from ctc.registry import (
     Project,
     ProjectsError,
     TaskTableError,
+    allowlist_ignored,
     find_project,
     load_projects,
     load_tasks,
 )
-from ctc.runner import RunOutcome, RunSpec, describe_tool, run_task
+from ctc.runner import run_task
+from ctc.worker import RunFunction, Worker, continue_prompt, job_label, model_effort
 
 log = logging.getLogger("ctc.bot")
 
 IGNORED_LOG_INTERVAL_S = 60.0
 SHUTDOWN_MARGIN_S = 10.0
+MAX_CHAIN = 30
 
 HELP_TEXT = """Commands (plain text or /slash):
 ping — alive check
 help — this list
-status — current run and last results
+status — current job, queue, paused chains, last results
 run <project> <N> — run task N of a project
+run <project> N-M · run <project> N,M,K — a chain; it pauses on review, blocked or failed
+next <project> — run the next unfinished task
+queue — waiting jobs · clear — remove them
+stop — finish the current job, then hold · resume — release the hold
+cancel — kill the current job now
+continue <chain> — resume a paused chain
 projects — registered projects and their task counts
 tasks <project> — a project's task table"""
 
@@ -67,14 +66,42 @@ tasks <project> — a project's task table"""
 
 @dataclass(frozen=True)
 class Command:
-    name: str  # ping | help | status | run | projects | tasks | error
+    # ping | help | status | run | next | queue | clear | stop | resume | cancel | continue
+    # | projects | tasks | error
+    name: str
     project: str = ""
-    task: int = 0
+    tasks: tuple[int, ...] = ()
+    chain: int = 0  # continue: 0 = the only paused chain
     error: str = ""
 
 
-_RUN_USAGE = "Usage: run <project> <N>, for example: run example 3"
+_RUN_USAGE = "Usage: run <project> <N>, N-M or N,M,K, for example: run example 3-5"
 _TASKS_USAGE = "Usage: tasks <project>, for example: tasks example"
+_NEXT_USAGE = "Usage: next <project>, for example: next example"
+_CONTINUE_USAGE = "Usage: continue <chain>, for example: continue 3"
+_NO_ARGS = ("ping", "help", "status", "projects", "queue", "clear", "stop", "resume", "cancel")
+_ITEM = re.compile(r"([0-9]{1,3})(?:-([0-9]{1,3}))?")
+
+
+def parse_tasks(text: str) -> tuple[int, ...] | str:
+    """'3' · '3-5' · '3,5,8' · '1-3,7' → task numbers in order, or an error text."""
+    numbers: list[int] = []
+    for item in text.split(","):
+        match = _ITEM.fullmatch(item)
+        if not match:
+            return _RUN_USAGE
+        first = int(match.group(1))
+        last = int(match.group(2)) if match.group(2) else first
+        if first == 0 or last < first:
+            return _RUN_USAGE
+        if last - first >= MAX_CHAIN:
+            return f"A chain can have at most {MAX_CHAIN} tasks."
+        numbers.extend(range(first, last + 1))
+    if len(numbers) > MAX_CHAIN:
+        return f"A chain can have at most {MAX_CHAIN} tasks."
+    if len(set(numbers)) != len(numbers):
+        return "A task appears twice in that list."
+    return tuple(numbers)
 
 
 def parse_command(text: str) -> Command:
@@ -88,40 +115,29 @@ def parse_command(text: str) -> Command:
     args = words[1:]
     if verb == "start":  # Telegram sends /start (sometimes with a payload) on first contact
         return Command("help")
-    if verb in ("ping", "help", "status", "projects") and not args:
+    if verb in _NO_ARGS and not args:
         return Command(verb)
-    if verb == "tasks":
+    if verb in ("tasks", "next"):
         if len(args) != 1:
-            return Command("error", error=_TASKS_USAGE)
-        return Command("tasks", project=args[0])
+            return Command("error", error=_TASKS_USAGE if verb == "tasks" else _NEXT_USAGE)
+        return Command(verb, project=args[0])
+    if verb == "continue":
+        if not args:
+            return Command("continue")
+        if len(args) == 1 and re.fullmatch(r"#?[0-9]{1,9}", args[0]):
+            return Command("continue", chain=int(args[0].lstrip("#")))
+        return Command("error", error=_CONTINUE_USAGE)
     if verb != "run":
         return unknown
-    if len(args) >= 2 and re.fullmatch(r"\d+(?:\s*[-,]\s*\d*)+", " ".join(args[1:])):
-        return Command("error", error="Chains aren't supported yet. Run one task at a time.")
-    if len(args) != 2 or not re.fullmatch(r"[0-9]{1,3}", args[1]) or int(args[1]) == 0:
+    if len(args) < 2:
         return Command("error", error=_RUN_USAGE)
-    return Command("run", project=args[0], task=int(args[1]))
+    tasks = parse_tasks("".join(args[1:]))  # "1, 2" and "1 - 3" work too
+    if isinstance(tasks, str):
+        return Command("error", error=tasks)
+    return Command("run", project=args[0], tasks=tasks)
 
 
 # --- the bot ------------------------------------------------------------------------------------
-
-
-@dataclass
-class ActiveRun:
-    project: Project
-    task: int
-    model: str
-    effort: str
-    session_id: str
-    started: float
-    last_tool: str | None = None
-
-    @property
-    def label(self) -> str:
-        return task_label(self.project.name, self.task)
-
-
-RunFunction = Callable[..., Awaitable[RunOutcome]]
 
 
 def _lookup(projects: list[Project], name: str) -> Project | str:
@@ -132,15 +148,24 @@ def _lookup(projects: list[Project], name: str) -> Project | str:
     return f"Unknown project: {name[:40]}. Known: {known}"
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
 class CtcBot:
-    def __init__(self, settings: Settings, notifier: Notifier, run: RunFunction = run_task):
+    def __init__(
+        self,
+        settings: Settings,
+        notifier: Notifier,
+        store: Store,
+        run: RunFunction = run_task,
+    ):
         self.settings = settings
         self.notifier = notifier
-        self._run_task = run
-        self.current: ActiveRun | None = None
-        self.run_handle: asyncio.Task | None = None
-        self._run_spec: RunSpec | None = None
-        self.recent: deque[str] = deque(maxlen=3)
+        self.store = store
+        self.worker = Worker(
+            store, notifier, self.resolve_project, run=run, claude_bin=settings.claude_bin
+        )
         self._ignored = 0
         self._ignored_logged_at: float | None = None
 
@@ -150,6 +175,43 @@ class CtcBot:
         # New messages only: editing an old `run` message must not run it again.
         app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, self.on_message))
         app.add_error_handler(self.on_error)
+
+    # --- lifecycle ------------------------------------------------------------------------------
+
+    async def start(self, app: Application | None = None) -> None:
+        """post_init: recover from a crash, say hello, start the worker."""
+        interrupted = await self.worker.recover()
+        waiting = len(self.store.waiting_jobs())
+        text = "🟢 CTC online"
+        if interrupted or waiting:
+            text += f" — {_plural(len(interrupted), 'interrupted job')}, {waiting} queued"
+        for job in interrupted:
+            text += (
+                f"\n⚠️ {job_label(job)} was interrupted by the restart."
+                f" Send: continue {job.chain_id} · or clear"
+            )
+        if self.worker.held:
+            text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
+        await self.notifier.send(text)
+        self.worker.start()
+
+    async def shutdown(self, app: Application | None = None) -> None:
+        """post_stop: kill a running claude and wait until it is really gone.
+
+        claude has its own process group, so returning early would leave it running. The job
+        stays RUNNING in the database and becomes INTERRUPTED at the next start.
+        """
+        current = self.worker.current
+        if current is not None:
+            await self.notifier.send(
+                f"⛔ {current.label} stopped — the bot is shutting down."
+                " It will show as interrupted after the restart."
+            )
+        grace = current.spec.kill_grace_s if current else 0.0
+        if not await self.worker.stop(grace + SHUTDOWN_MARGIN_S):
+            log.error("run did not stop in time")
+        with contextlib.suppress(Exception):
+            self.store.close()
 
     # --- access control (D6) --------------------------------------------------------------------
 
@@ -192,46 +254,53 @@ class CtcBot:
         message = update.effective_message
         if message is None or not message.text:
             return
-        command = parse_command(message.text)
-        if command.name == "ping":
-            await self.notifier.send("pong 🟢")
-        elif command.name == "help":
-            await self.notifier.send(HELP_TEXT)
-        elif command.name == "status":
-            await self.notifier.send(self.status_text())
-        elif command.name == "projects":
-            await self.notifier.send(self.projects_text())
-        elif command.name == "tasks":
-            await self.notifier.send(self.tasks_text(command.project))
-        elif command.name == "run":
-            refusal = self.start_run(command.project, command.task)
-            if refusal:
-                await self.notifier.send(refusal)
-        else:
-            await self.notifier.send(command.error)
+        reply = self.handle(parse_command(message.text), " ".join(message.text.split()))
+        if reply:
+            await self.notifier.send(reply)
+
+    def handle(self, command: Command, text: str) -> str | None:
+        """Synchronous on purpose: nothing can slip in between a check and the write after it."""
+        name = command.name
+        if name == "ping":
+            return "pong 🟢"
+        if name == "help":
+            return HELP_TEXT
+        if name == "status":
+            return self.status_text()
+        if name == "projects":
+            return self.projects_text()
+        if name == "tasks":
+            return self.tasks_text(command.project)
+        if name == "run":
+            return self.enqueue(command.project, command.tasks, text)
+        if name == "next":
+            return self.enqueue_next(command.project, text)
+        if name == "queue":
+            return self.queue_text()
+        if name == "clear":
+            return self.clear()
+        if name == "stop":
+            return self.stop()
+        if name == "resume":
+            return self.resume()
+        if name == "cancel":
+            return self.cancel()
+        if name == "continue":
+            return self.continue_chain(command.chain)
+        return command.error
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Not the update itself: its repr contains the message text.
         update_id = update.update_id if isinstance(update, Update) else None
         log.error("error while handling update %s", update_id, exc_info=context.error)
 
-    def status_text(self) -> str:
-        run = self.current
-        if run is None:
-            lines = ["Idle."]
-        else:
-            lines = [
-                f"Running {run.label} · {run.model.capitalize()} · {run.effort}"
-                f" · {format_duration(time.monotonic() - run.started)}"
-            ]
-            if run.last_tool:
-                lines.append(f"Last tool: {run.last_tool}")
-        if self.recent:
-            lines.append("Recent:")
-            lines.extend(self.recent)
-        return "\n".join(lines)
-
     # --- registry (re-read on every command) ----------------------------------------------------
+
+    def resolve_project(self, name: str) -> Project | str:
+        try:
+            return _lookup(load_projects(self.settings.ctc_projects_file), name)
+        except ProjectsError as exc:
+            return f"⛔ {exc}"
 
     def projects_text(self) -> str:
         try:
@@ -250,10 +319,7 @@ class CtcBot:
         return "\n".join(lines)
 
     def tasks_text(self, name: str) -> str:
-        try:
-            project = _lookup(load_projects(self.settings.ctc_projects_file), name)
-        except ProjectsError as exc:
-            return f"⛔ {exc}"
+        project = self.resolve_project(name)
         if isinstance(project, str):
             return project
         try:
@@ -268,103 +334,202 @@ class CtcBot:
         )
         return "\n".join(lines)
 
-    # --- running --------------------------------------------------------------------------------
+    # --- queueing -------------------------------------------------------------------------------
 
-    def start_run(self, name: str, task: int) -> str | None:
-        """Start a run in the background; return a refusal message if it can't start.
-
-        Synchronous on purpose: nothing can slip in between the busy check and taking the slot.
-        """
-        if self.current is not None:
-            return f"⏳ busy: {self.current.label} is still running. Try again when it finishes."
+    def enqueue(self, name: str, numbers: tuple[int, ...], text: str) -> str | None:
+        """`run`: one chain with a job per task. Replies only when the run won't start at once
+        (the ▶️ message follows immediately otherwise) or when there is something to warn about."""
+        project = self.resolve_project(name)
+        if isinstance(project, str):
+            return project
         try:
-            projects = load_projects(self.settings.ctc_projects_file)
-        except ProjectsError as exc:
-            return f"⛔ {exc}"
-        project = _lookup(projects, name)
+            rows = {t.number: t for t in load_tasks(project)}
+        except TaskTableError as exc:
+            return f"⛔ {project.name}: {exc}"
+        missing = [n for n in numbers if n not in rows]
+        if missing:
+            listed = ", ".join(f"{n:02d}" for n in missing)
+            return f"⛔ {project.name} has no task {listed}. Send: tasks {project.name}"
+
+        ahead = self.worker.current is not None or self.store.next_job() is not None
+        held = self.worker.held
+        jobs = [
+            NewJob(n, rows[n].title, rows[n].model_for(project), rows[n].effort_for(project))
+            for n in numbers
+        ]
+        chain, created = self.store.add_chain(project.name, text, jobs)
+        self.worker.wake()
+
+        lines = []
+        if len(created) > 1 or ahead or held:
+            if len(created) > 1:
+                order = " → ".join(j.task_no for j in created)
+                head = f"📥 Chain {chain.id}: {project.name} {order} ({len(created)} tasks)"
+            else:
+                head = f"📥 Queued {job_label(created[0])} (chain {chain.id})"
+            if held:
+                head += f" — queue held ({held}); send resume to start"
+            elif self.worker.current is not None:
+                head += f" — after {self.worker.current.label}"
+            lines.append(head)
+        if allowlist_ignored(project):
+            lines.append(
+                f"⚠️ Claude Code hasn't trusted {project.name}'s folder yet, so its"
+                " .claude/settings.json allowlist is ignored and commands will be denied."
+                " Open claude there once and accept the trust prompt."
+            )
+        return "\n".join(lines) or None
+
+    def enqueue_next(self, name: str, text: str) -> str | None:
+        """`next`: the first task after the last one CTC saw finish DONE (D29)."""
+        project = self.resolve_project(name)
         if isinstance(project, str):
             return project
         try:
             tasks = load_tasks(project)
         except TaskTableError as exc:
             return f"⛔ {project.name}: {exc}"
-        row = next((t for t in tasks if t.number == task), None)
-        if row is None:
-            return f"⛔ {project.name} has no task {task:02d}. Send: tasks {project.name}"
+        latest = self.store.latest_status_by_task(project.name)
+        if not latest:
+            return (
+                f"⛔ CTC hasn't run any task of {project.name} yet, so it can't tell which one is"
+                f" next. Start with: run {project.name} <N>"
+            )
+        done = {n for n, status in latest.items() if status == "DONE"}
+        last_done = max((i for i, t in enumerate(tasks) if t.number in done), default=-1)
+        candidate = next((t for t in tasks[last_done + 1 :] if t.number not in done), None)
+        if candidate is None:
+            return f"✅ {project.name}: every task after the last finished one is done."
+        open_job = self.store.open_job_for_task(project.name, candidate.number)
+        if open_job is not None:
+            hint = f" Send: continue {open_job.chain_id}" if open_job.status in PAUSING else ""
+            return (
+                f"⏳ {job_label(open_job)} is already {open_job.status.lower()}"
+                f" (chain {open_job.chain_id}).{hint}"
+            )
+        return self.enqueue(project.name, (candidate.number,), text)
 
-        model, effort = row.model_for(project), row.effort_for(project)
-        session_id = str(uuid.uuid4())
-        spec = RunSpec(
-            project_dir=project.path,
-            prompt=f"run task {task:02d}",
-            model=model,
-            effort=effort,
-            session_id=session_id,
-            timeout_s=project.timeout_s,
-            max_turns=project.max_turns,
-            permission_mode=project.permission_mode,
-            allowed_tools=project.allowed_tools,
-            claude_bin=self.settings.claude_bin,
-        )
-        run = ActiveRun(project, task, model, effort, session_id, time.monotonic())
-        self.current, self._run_spec = run, spec
-        self.run_handle = asyncio.create_task(self._execute(run, spec))
-        self.run_handle.add_done_callback(self._run_finished)
-        return None
+    def clear(self) -> str:
+        jobs, chains = self.store.clear()
+        self.worker.wake()
+        text = f"🧹 Cleared {_plural(jobs, 'waiting job')} ({_plural(chains, 'chain')} closed)."
+        if self.worker.current is not None:
+            text += f"\n{self.worker.current.label} keeps running; send cancel to stop it."
+        return text
 
-    async def _execute(self, run: ActiveRun, spec: RunSpec) -> None:
-        name, task = run.project.name, run.task
+    def stop(self) -> str:
+        if self.worker.held:
+            return f"Already held ({self.worker.held}). Send resume to release."
+        self.worker.hold("stop")
+        if self.worker.current is not None:
+            return (
+                f"⏸️ Holding: {self.worker.current.label} finishes, then nothing new starts."
+                " Send resume to go on."
+            )
+        return "⏸️ Holding: nothing new starts until you send resume."
 
-        def on_event(event: dict) -> None:
-            if event.get("type") != "assistant":
-                return
-            for block in (event.get("message") or {}).get("content") or []:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    run.last_tool = self.notifier.redactor(describe_tool(block))
+    def resume(self) -> str:
+        if not self.worker.release():
+            return "Not held."
+        waiting = len(self.store.waiting_jobs())
+        return f"🟢 Released — {_plural(waiting, 'job')} waiting."
 
-        try:
-            await self.notifier.send(start_message(name, task, spec.model, spec.effort))
-            try:
-                outcome = await self._run_task(spec, on_event=on_event)
-                text = outcome_message(name, task, outcome, spec.project_dir)
-                label = outcome_label(outcome)
-            except Exception as exc:
-                log.exception("run crashed")
-                text = f"⛔ {run.label} failed — internal error: {type(exc).__name__}"
-                label = "internal error"
-            self.recent.appendleft(self.notifier.redactor(f"{run.label} — {label}"))
-            # Free the slot before replying, so a quick next `run` isn't refused as busy.
-            self._release(run)
-            await self.notifier.send(text)
-        finally:
-            self._release(run)
+    def cancel(self) -> str:
+        current = self.worker.cancel_current()
+        if current is None:
+            return "Nothing is running."
+        return f"Cancelling {current.label}…"
 
-    def _release(self, run: ActiveRun) -> None:
-        if self.current is run:
-            self.current = None
+    def continue_chain(self, chain_id: int) -> str | None:
+        paused = self.store.paused_chains()
+        if chain_id == 0:
+            if len(paused) != 1:
+                ids = ", ".join(str(c.id) for c, _, _ in paused) or "none"
+                return f"{_CONTINUE_USAGE}. Paused chains: {ids}"
+            chain_id = paused[0][0].id
+        chain = self.store.chain(chain_id)
+        if chain is None:
+            return f"No chain {chain_id}."
+        if chain.status != "PAUSED":
+            return f"Chain {chain_id} is {chain.status.lower()}, not paused."
+        job = self.store.continue_chain(chain_id, continue_prompt)
+        self.worker.wake()
+        if self.worker.current is not None or self.worker.held:
+            target = job_label(job) if job else "the next task"
+            why = (
+                f"queue held ({self.worker.held})"
+                if self.worker.held
+                else "waits for the current job"
+            )
+            return f"🔁 Chain {chain_id} continues with {target} — {why}."
+        return None  # ▶️ follows
 
-    def _run_finished(self, handle: asyncio.Task) -> None:
-        # Second line of defence: covers a task cancelled before its first step.
-        if handle is not self.run_handle:
-            return
-        self.current = None
-        if not handle.cancelled() and handle.exception() is not None:
-            log.error("run task failed", exc_info=handle.exception())
+    # --- status ---------------------------------------------------------------------------------
 
-    async def shutdown(self, app: Application | None = None) -> None:
-        """post_stop: kill a running claude and wait until it is really gone.
+    def _paused_lines(self) -> list[str]:
+        lines = []
+        for chain, job, left in self.store.paused_chains():
+            at = f" at {job_label(job)} ({job.status.lower()})" if job else ""
+            more = f", {left} waiting" if left else ""
+            lines.append(f"Paused: chain {chain.id}{at}{more} — continue {chain.id}")
+        return lines
 
-        claude has its own process group, so returning early would leave it running.
-        """
-        handle, run, spec = self.run_handle, self.current, self._run_spec
-        if handle is None or handle.done() or spec is None:
-            return
-        handle.cancel()
-        if run is not None:
-            await self.notifier.send(f"⛔ {run.label} stopped — the bot is shutting down.")
-        _, pending = await asyncio.wait({handle}, timeout=spec.kill_grace_s + SHUTDOWN_MARGIN_S)
-        if pending:
-            log.error("run did not stop in time")
+    def status_text(self) -> str:
+        current = self.worker.current
+        if current is None:
+            lines = ["Idle."]
+        else:
+            line = (
+                f"Running {current.label} · {model_effort(current.job)}"
+                f" · {format_duration(time.monotonic() - current.started)}"
+            )
+            if current.chain_size > 1:
+                line += (
+                    f" · chain {current.job.chain_id}"
+                    f" ({current.job.position + 1}/{current.chain_size})"
+                )
+            lines = [line]
+            if current.last_tool:
+                lines.append(f"Last tool: {current.last_tool}")
+        waiting = self.store.waiting_jobs()
+        if waiting:
+            lines.append(f"Queue: {_plural(len(waiting), 'job')} waiting")
+        if self.worker.held:
+            lines.append(f"⏸️ Held: {self.worker.held} — send resume")
+        lines.extend(self._paused_lines())
+        recent = self.store.recent_results(3)
+        if recent:
+            lines.append("Recent:")
+            lines.extend(self.notifier.redactor(_result_line(job)) for job in recent)
+        return "\n".join(lines)
+
+    def queue_text(self) -> str:
+        lines = []
+        if self.worker.current is not None:
+            lines.append(f"Running: {self.worker.current.label}")
+        waiting = self.store.waiting_jobs()
+        paused_ids = {c.id for c, _, _ in self.store.paused_chains()}
+        if waiting:
+            lines.append(f"Queue ({len(waiting)}):")
+            for job in waiting:
+                note = " (paused)" if job.chain_id in paused_ids else ""
+                lines.append(f"chain {job.chain_id} · {job_label(job)} · {model_effort(job)}{note}")
+        else:
+            lines.append("Queue is empty.")
+        lines.extend(self._paused_lines())
+        if self.worker.held:
+            lines.append(f"⏸️ Held: {self.worker.held} — send resume")
+        return "\n".join(lines)
+
+
+def _result_line(job: Job) -> str:
+    status = job.status.lower()
+    if job.status in ("FAILED", "INTERRUPTED") and job.reason:
+        status += f": {job.reason[:60]}"
+    return f"{task_label(job.project, job.task)} — {status}"
+
+
+# --- HTTP ---------------------------------------------------------------------------------------
 
 
 def proxy_from_env(env: Mapping[str, str]) -> str | None:
@@ -419,18 +584,23 @@ def build_application(
     *,
     request: BaseRequest | None = None,
     run: RunFunction = run_task,
+    store: Store | None = None,
 ) -> tuple[Application, CtcBot]:
-    """`request` replaces the HTTP layer in tests."""
+    """`request` replaces the HTTP layer in tests. The store defaults to $CTC_DATA_DIR/ctc.db."""
     builder = Application.builder().token(settings.telegram_bot_token.get_secret_value())
     builder = builder.request(request or _http_request(8))
     builder = builder.get_updates_request(request or _http_request(1))
     holder: dict[str, CtcBot] = {}
 
+    async def post_init(app: Application) -> None:
+        await holder["bot"].start(app)
+
     async def post_stop(app: Application) -> None:
         await holder["bot"].shutdown(app)
 
-    app = builder.post_stop(post_stop).build()
-    bot = CtcBot(settings, Notifier(app.bot, settings.allowed_user_id, redactor), run=run)
+    app = builder.post_init(post_init).post_stop(post_stop).build()
+    store = store or Store(settings.ctc_data_dir / DB_FILE)
+    bot = CtcBot(settings, Notifier(app.bot, settings.allowed_user_id, redactor), store, run=run)
     holder["bot"] = bot
     bot.register(app)
     return app, bot

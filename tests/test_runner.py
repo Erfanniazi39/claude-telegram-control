@@ -359,3 +359,10 @@ def test_parse_reset_text():
     ts = runner.parse_reset_text("resets 5:30pm", now)
     assert datetime.fromtimestamp(ts, ZoneInfo("UTC")).hour == 17
     assert runner.parse_reset_text("no time here", now) is None
+
+
+async def test_on_spawn_gets_the_process_group_id(make_spec, scenario):
+    scenario("done")
+    pids: list[int] = []
+    out = await run_task(make_spec(), on_spawn=pids.append)
+    assert out.kind == "result" and len(pids) == 1 and pids[0] > 1

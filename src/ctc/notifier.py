@@ -195,7 +195,12 @@ def outcome_message(
     outcome: RunOutcome,
     project_dir: Path,
     now: float | None = None,
+    *,
+    follow_up: str | None = None,
+    next_up: str | None = None,
 ) -> str:
+    """`follow_up`: how to go on (chain hints from the worker); replaces the single-run hints.
+    `next_up`: the chain's next task for ✅, e.g. "02 (Haiku · low)"."""
     label = task_label(project, task)
     result = outcome.result if outcome.kind == "result" else None
     duration = format_duration(outcome.wall_ms / 1000) if outcome.wall_ms is not None else None
@@ -205,6 +210,7 @@ def outcome_message(
         else ""
     )
     again = f"run {project} {task}"
+    tail = f"\n{follow_up}" if follow_up else ""
 
     if result and result.status == "DONE":
         parts = [f"✅ {label} done — {result.summary}"]
@@ -214,7 +220,9 @@ def outcome_message(
             parts.append(f"commit {result.commit}")
         if duration:
             parts.append(duration)
-        return " · ".join(parts) + _denials(outcome)
+        if next_up:
+            parts.append(f"next: {next_up}")
+        return " · ".join(parts) + _denials(outcome) + tail
 
     if result and result.status == "REVIEW":
         lines = [f"❓ {label} needs you:", result.summary]
@@ -225,17 +233,20 @@ def outcome_message(
         if len(result.questions) > MAX_QUESTIONS:
             lines.append(f"(+{len(result.questions) - MAX_QUESTIONS} more in the task report)")
         lines.append("Answering from Telegram isn't built yet.")
-        return "\n".join(lines) + on_pc + _denials(outcome)
+        return "\n".join(lines) + tail + on_pc + _denials(outcome)
 
     if outcome.kind == "usage_limit":
         reset = f", resets {format_clock(outcome.reset_at, now)}" if outcome.reset_at else ""
-        text = f"⏸️ {label} — usage limit{reset}. Send `{again}` after that."
+        text = f"⏸️ {label} — usage limit{reset}."
+        text += tail if follow_up else f" Send `{again}` after that."
         return text + on_pc + _denials(outcome)
 
     if result:  # BLOCKED or FAILED
         head = f"⛔ {label} {result.status.lower()} — {result.summary}"
     elif outcome.kind == "transient":
-        head = f"⛔ {label} failed — {outcome.reason}. Send `{again}` to try again."
+        head = f"⛔ {label} failed — {outcome.reason}."
+        if not follow_up:
+            head += f" Send `{again}` to try again."
     elif outcome.kind == "config_error":
         head = f"⛔ {label} could not run — {outcome.reason}"
         if outcome.hold:
@@ -246,7 +257,7 @@ def outcome_message(
         head = f"⛔ {label} failed — {outcome.reason}"
     if duration:
         head += f" · {duration}"
-    return head + on_pc + _denials(outcome)
+    return head + tail + on_pc + _denials(outcome)
 
 
 # --- sending ------------------------------------------------------------------------------------

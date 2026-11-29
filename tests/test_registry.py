@@ -7,7 +7,9 @@ from ctc.registry import (
     ProjectsError,
     Task,
     TaskTableError,
+    allowlist_ignored,
     check_project,
+    claude_config_file,
     find_project,
     load_projects,
     load_tasks,
@@ -183,3 +185,27 @@ def test_malformed_tables(text, message):
 def test_task_numbers_share_one_key():
     for written in ("01", "1", '"01"', "**01**", "`1`"):
         assert parse_task_table(HEAD + f"| {written} | a | Opus | low | |\n")[0].number == 1
+
+
+def test_allowlist_ignored_only_for_untrusted_folders_with_rules(tmp_path, monkeypatch):
+    import json
+
+    folder = tmp_path / "proj"
+    (folder / ".claude").mkdir(parents=True)
+    project = Project(name="p", path=folder)
+    config = tmp_path / ".claude.json"
+    assert not allowlist_ignored(project, config)  # no settings.json
+    (folder / ".claude" / "settings.json").write_text('{"permissions": {"allow": []}}')
+    assert not allowlist_ignored(project, config)  # no rules
+    (folder / ".claude" / "settings.json").write_text('{"permissions": {"allow": ["Bash(ls)"]}}')
+    assert not allowlist_ignored(project, config)  # no Claude config: unknown, no warning
+    config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": False}}}))
+    assert allowlist_ignored(project, config)
+    config.write_text(json.dumps({"projects": {}}))
+    assert allowlist_ignored(project, config)
+    config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": True}}}))
+    assert not allowlist_ignored(project, config)
+    config.write_text("not json")
+    assert not allowlist_ignored(project, config)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    assert claude_config_file() == config

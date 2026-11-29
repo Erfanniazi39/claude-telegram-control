@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from telegram.request import BaseRequest
 from ctc.__main__ import setup_logging
 from ctc.bot import Command, build_application, parse_command, proxy_from_env
 from ctc.config import Settings
+from ctc.db import DB_FILE, NewJob, Store
 from ctc.notifier import Redactor
 from ctc.runner import RunOutcome, TaskResult
 
@@ -54,8 +56,9 @@ class FakeRequest(BaseRequest):
 
 
 class Harness:
-    def __init__(self, app, bot, request):
+    def __init__(self, app, bot, request, tmp_path):
         self.app, self.bot, self.request = app, bot, request
+        self.tmp_path = tmp_path
         self.update_id = 0
 
     async def say(self, text, *, user=OWNER, chat=None, chat_type="private", key="message"):
@@ -70,17 +73,69 @@ class Harness:
         update = Update.de_json({"update_id": self.update_id, key: message}, self.app.bot)
         await self.app.process_update(update)
 
-    async def finish_run(self):
-        await asyncio.wait_for(self.bot.run_handle, 30)
+    def _idle(self) -> bool:
+        worker = self.bot.worker
+        return worker.current is None and (
+            worker.held is not None or self.bot.store.next_job() is None
+        )
+
+    async def settle(self, timeout: float = 30):
+        """Wait until the worker has nothing it could start (and has sent its messages)."""
+
+        async def wait():
+            while True:
+                if self._idle():
+                    await asyncio.sleep(0.02)  # let a just-woken worker pick its job
+                    if self._idle():
+                        return
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait(), timeout)
+
+    async def running(self, *, pid: bool = False, timeout: float = 20):
+        """Wait until a job runs. With `pid`: until the fake CLI is really going (process group
+        stored and its first tool call seen), so killing it now leaves a started session."""
+
+        async def wait():
+            while True:
+                job = self.bot.store.running_job()
+                current = self.bot.worker.current
+                if current is not None and job and (not pid or (job.pid and current.last_tool)):
+                    return self.bot.store.job(job.id)
+                await asyncio.sleep(0.01)
+
+        return await asyncio.wait_for(wait(), timeout)
+
+    def statuses(self, chain_id: int = 1) -> list[str]:
+        return [j.status for j in self.bot.store.chain_jobs(chain_id)]
+
+    def chain_status(self, chain_id: int = 1) -> str:
+        return self.bot.store.chain(chain_id).status
+
+    def launches(self) -> list[list[str]]:
+        log = self.tmp_path / "fake.log"
+        if not log.exists():
+            return []
+        return [json.loads(line)["argv"] for line in log.read_text().splitlines()]
 
     @property
     def sent(self):
         return self.request.sent
 
 
+def arg(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
 @pytest.fixture
-def make_harness(tmp_path):
-    apps = []
+async def make_harness(tmp_path, monkeypatch):
+    for name in ("FAKE_CLAUDE_SCENARIO_FILE", "FAKE_CLAUDE_SCENARIO_MAP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_CLAUDE_GATE", str(tmp_path / "gate"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    bots = []
     project = tmp_path / "proj"
     (project / ".git").mkdir(parents=True)
     (project / "CLAUDE.md").write_text(
@@ -97,32 +152,44 @@ def make_harness(tmp_path):
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
     wrapper.chmod(0o755)
 
-    async def make(**kwargs) -> Harness:
+    async def make(*, start: bool = True, keep_hello: bool = False, **kwargs) -> Harness:
         settings = Settings(
             _env_file=None,
             telegram_bot_token=TOKEN,
             allowed_user_id=OWNER,
             ctc_projects_file=projects,
+            ctc_data_dir=tmp_path / "data",
             claude_bin=str(wrapper),
         )
         request = FakeRequest()
         app, bot = build_application(settings, Redactor(TOKEN, OWNER), request=request, **kwargs)
         await app.initialize()
-        apps.append(app)
-        return Harness(app, bot, request)
+        bots.append(bot)
+        harness = Harness(app, bot, request, tmp_path)
+        if start:
+            await bot.start()
+            if not keep_hello:
+                request.sent.clear()
+        return harness
 
-    return make
+    yield make
+    for bot in bots:
+        await bot.worker.stop(15)
+        try:
+            bot.store.close()
+        except Exception:
+            pass
 
 
 @pytest.fixture
 def blocking_run():
-    """A runner that waits until the test releases it."""
+    """A runner that waits until the test releases it (or the job is cancelled)."""
     release = asyncio.Event()
     specs = []
 
-    async def run(spec, **kwargs):
+    async def run(spec, *, cancel=None, on_event=None, **kwargs):
         specs.append(spec)
-        kwargs["on_event"](
+        on_event(
             {
                 "type": "assistant",
                 "message": {
@@ -130,7 +197,14 @@ def blocking_run():
                 },
             }
         )
-        await release.wait()
+        waiters = [asyncio.ensure_future(release.wait()), asyncio.ensure_future(cancel.wait())]
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        for waiter in waiters:
+            waiter.cancel()
+        if cancel.is_set():
+            return RunOutcome(
+                kind="cancelled", result=None, reason="cancelled", session_id=spec.session_id
+            )
         result = TaskResult(status="DONE", summary="ok")
         return RunOutcome(kind="result", result=result, reason="ok", session_id=spec.session_id)
 
@@ -149,10 +223,23 @@ def blocking_run():
         ("/help@ctc_bot", Command("help")),
         ("/start abc", Command("help")),
         ("STATUS", Command("status")),
-        ("run demo 8", Command("run", "demo", 8)),
+        ("run demo 8", Command("run", "demo", (8,))),
         ("/projects", Command("projects")),
         ("tasks demo", Command("tasks", "demo")),
-        ("/run Demo 08", Command("run", "Demo", 8)),
+        ("/run Demo 08", Command("run", "Demo", (8,))),
+        ("run demo 3-5", Command("run", "demo", (3, 4, 5))),
+        ("run demo 3,5,8", Command("run", "demo", (3, 5, 8))),
+        ("run demo 1, 2", Command("run", "demo", (1, 2))),
+        ("run demo 1-2,7", Command("run", "demo", (1, 2, 7))),
+        ("next demo", Command("next", "demo")),
+        ("queue", Command("queue")),
+        ("/clear", Command("clear")),
+        ("stop", Command("stop")),
+        ("resume", Command("resume")),
+        ("cancel", Command("cancel")),
+        ("continue 3", Command("continue", chain=3)),
+        ("continue #12", Command("continue", chain=12)),
+        ("continue", Command("continue")),
     ],
 )
 def test_parse(text, expected):
@@ -170,13 +257,20 @@ def test_parse(text, expected):
         ("tasks", "Usage"),
         ("tasks a b", "Usage"),
         ("projects x", "Unknown"),
+        ("queue now", "Unknown"),
         ("run demo", "Usage"),
         ("run demo 0", "Usage"),
         ("run demo 1000", "Usage"),
         ("run demo x", "Usage"),
         ("run demo ١", "Usage"),
-        ("run demo 1-3", "Chains"),
-        ("run demo 1, 2", "Chains"),
+        ("run demo 3-1", "Usage"),
+        ("run demo 1-", "Usage"),
+        ("run demo 1,,2", "Usage"),
+        ("run demo 1,1", "twice"),
+        ("run demo 1-31", "at most 30"),
+        ("next", "Usage"),
+        ("next a b", "Usage"),
+        ("continue x", "Usage"),
     ],
 )
 def test_parse_errors(text, fragment):
@@ -274,7 +368,7 @@ async def test_strangers_and_groups_get_no_reply(make_harness, blocking_run, kwa
         await harness.say("ping", **kwargs)
         await harness.say("run demo 1", **kwargs)
     assert harness.sent == []
-    assert harness.bot.run_handle is None
+    assert harness.bot.store.waiting_jobs() == [] and harness.bot.worker.current is None
     assert caplog.text.count("ignored update") == 1  # rate limited
     assert "run demo" not in caplog.text
 
@@ -285,49 +379,72 @@ async def test_owner_gets_replies_and_edits_are_ignored(make_harness, blocking_r
     await harness.say("/help")
     await harness.say("run demo 1", key="edited_message")
     assert harness.sent[0] == "pong 🟢"
-    assert "run <project> <N>" in harness.sent[1]
-    assert len(harness.sent) == 2 and harness.bot.run_handle is None
+    assert "run <project> N-M" in harness.sent[1]
+    assert len(harness.sent) == 2 and harness.bot.store.waiting_jobs() == []
 
 
-# --- running ------------------------------------------------------------------------------------
+async def test_startup_says_hello_and_creates_the_database(make_harness, tmp_path):
+    harness = await make_harness(keep_hello=True)
+    assert harness.sent == ["🟢 CTC online"]
+    store = harness.bot.store
+    assert store.path == tmp_path / "data" / DB_FILE
+    assert store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-async def test_run_end_to_end_with_fake_cli(make_harness, monkeypatch):
-    monkeypatch.delenv("FAKE_CLAUDE_SCENARIO_FILE", raising=False)
-    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+# --- single runs --------------------------------------------------------------------------------
+
+
+async def test_run_end_to_end_with_fake_cli(make_harness):
     harness = await make_harness()
     await harness.say("run d 3")
-    await harness.finish_run()
+    await harness.settle()
     assert harness.sent[0] == "▶️ demo · Task 03 · Sonnet · medium"
     assert harness.sent[1].startswith("✅ demo · Task 03 done — All good.")
-    assert harness.bot.current is None
+    assert "next:" not in harness.sent[1] and "Chain" not in harness.sent[1]
+    assert harness.statuses() == ["DONE"] and harness.chain_status() == "DONE"
     await harness.say("status")
     assert harness.sent[-1] == "Idle.\nRecent:\ndemo · Task 03 — done"
+    job = harness.bot.store.chain_jobs(1)[0]
+    assert (job.commit_hash, job.tests, job.session_started) == ("abc1234", "3 passed, 0 failed", 1)
 
 
-async def test_second_run_is_busy_and_status_shows_the_run(make_harness, blocking_run):
+async def test_second_run_waits_in_the_queue(make_harness, blocking_run):
     harness = await make_harness(run=blocking_run)
     await harness.say("run demo 1")
-    await harness.say("run demo 2")  # the handler returned while the run is still going
-    await asyncio.sleep(0)
+    await harness.running()
+    await harness.say("run demo 2")
+    assert harness.sent[-1] == "📥 Queued demo · Task 02 (chain 2) — after demo · Task 01"
     await harness.say("status")
-    assert any(text.startswith("⏳ busy: demo · Task 01") for text in harness.sent)
-    assert harness.sent[-1].startswith("Running demo · Task 01 · Sonnet · medium")
-    assert "Last tool: Bash(ls)" in harness.sent[-1]
+    status = harness.sent[-1]
+    assert status.startswith("Running demo · Task 01 · Sonnet · medium · ")
+    assert "Last tool: Bash(ls)" in status and "Queue: 1 job waiting" in status
+    await harness.say("queue")
+    assert harness.sent[-1] == (
+        "Running: demo · Task 01\nQueue (1):\nchain 2 · demo · Task 02 · Opus · high"
+    )
     blocking_run.release.set()
-    await harness.finish_run()
-    assert [spec.prompt for spec in blocking_run.specs] == ["run task 01"]
-    assert harness.bot.current is None
+    await harness.settle()
+    assert [spec.prompt for spec in blocking_run.specs] == ["run task 01", "run task 02"]
+    assert [(s.model, s.effort) for s in blocking_run.specs] == [
+        ("sonnet", "medium"),
+        ("opus", "high"),
+    ]
+    await harness.say("queue")
+    assert harness.sent[-1] == "Queue is empty."
 
 
-async def test_unknown_project_and_missing_file(make_harness, blocking_run):
+async def test_unknown_project_missing_task_and_missing_file(make_harness, blocking_run):
     harness = await make_harness(run=blocking_run)
     await harness.say("run nope 1")
+    await harness.say("run demo 9")
+    await harness.say("run demo 2-4")
     harness.bot.settings.ctc_projects_file.unlink()
     await harness.say("run demo 1")
     assert harness.sent[0] == "Unknown project: nope. Known: demo"
-    assert harness.sent[1].startswith("⛔ projects file not found")
-    assert harness.bot.current is None
+    assert harness.sent[1] == "⛔ demo has no task 09. Send: tasks demo"
+    assert harness.sent[2] == "⛔ demo has no task 04. Send: tasks demo"
+    assert harness.sent[3].startswith("⛔ projects file not found")
+    assert harness.bot.store.waiting_jobs() == [] and harness.bot.store.chain(1) is None
 
 
 async def test_projects_and_tasks_reload_on_every_command(make_harness, blocking_run):
@@ -347,53 +464,337 @@ async def test_projects_and_tasks_reload_on_every_command(make_harness, blocking
     assert "demo (d) · ⚠️ CLAUDE.md has no heading" in harness.sent[2]
     assert harness.sent[3].startswith("⛔ demo: CLAUDE.md has no heading")
     assert harness.sent[4] == harness.sent[3]
-    assert harness.bot.run_handle is None
+    assert harness.bot.store.chain(1) is None
 
 
-async def test_run_uses_the_rows_model_and_effort(make_harness, blocking_run):
-    harness = await make_harness(run=blocking_run)
-    await harness.say("run demo 9")
-    assert harness.sent[-1] == "⛔ demo has no task 09. Send: tasks demo"
-    assert harness.bot.run_handle is None
-    await harness.say("run demo 2")
-    await asyncio.sleep(0)
-    await harness.say("status")
-    assert harness.sent[-1].startswith("Running demo · Task 02 · Opus · high")
-    blocking_run.release.set()
-    await harness.finish_run()
-    assert [(s.model, s.effort) for s in blocking_run.specs] == [("opus", "high")]
-
-
-async def test_crash_and_failed_send_release_the_slot(make_harness):
+async def test_crash_and_failed_send_dont_stop_the_worker(make_harness):
     async def crash(spec, **kwargs):
         raise RuntimeError("secret detail")
 
     harness = await make_harness(run=crash)
     await harness.say("run demo 1")
-    await harness.finish_run()
-    assert harness.sent[-1] == "⛔ demo · Task 01 failed — internal error: RuntimeError"
-    assert harness.bot.current is None
+    await harness.settle()
+    assert harness.sent[-1] == (
+        "⛔ demo · Task 01 failed — internal error: RuntimeError\nSend: continue 1 to re-run it."
+    )
+    assert harness.statuses() == ["FAILED"]
 
     harness.request.fail_sends = True
     await harness.say("run demo 2")
-    await harness.finish_run()
-    assert harness.bot.current is None
+    await harness.settle()
+    assert harness.statuses(2) == ["FAILED"] and harness.bot.worker.current is None
 
 
-async def test_shutdown_kills_the_claude_process(make_harness, monkeypatch, tmp_path):
+async def test_project_removed_while_queued_fails_the_job(make_harness, blocking_run):
+    harness = await make_harness(run=blocking_run)
+    await harness.say("run demo 1")
+    await harness.running()
+    await harness.say("run demo 2")
+    projects = harness.bot.settings.ctc_projects_file
+    projects.write_text(projects.read_text().replace("name: demo", "name: other"))
+    blocking_run.release.set()
+    await harness.settle()
+    assert harness.statuses(2) == ["FAILED"]
+    assert harness.sent[-1].startswith("⛔ demo · Task 02 could not run — Unknown project: demo")
+
+
+# --- chains -------------------------------------------------------------------------------------
+
+
+async def test_chain_of_three_all_done(make_harness):
+    harness = await make_harness()
+    await harness.say("run demo 1-3")
+    await harness.settle()
+    assert harness.sent[0] == "📥 Chain 1: demo 01 → 02 → 03 (3 tasks)"
+    starts = [t for t in harness.sent if t.startswith("▶️")]
+    assert starts == [
+        "▶️ demo · Task 01 · Sonnet · medium · chain 1 (1/3)",
+        "▶️ demo · Task 02 · Opus · high · chain 1 (2/3)",
+        "▶️ demo · Task 03 · Sonnet · medium · chain 1 (3/3)",
+    ]
+    dones = [t for t in harness.sent if t.startswith("✅")]
+    assert len(dones) == 3
+    assert dones[0].endswith("next: 02 (Opus · high)")
+    assert dones[1].endswith("next: 03 (Sonnet · medium)")
+    assert dones[2].endswith("🏁 Chain 1 done: 3/3 tasks.")
+    assert harness.statuses() == ["DONE"] * 3 and harness.chain_status() == "DONE"
+    launches = harness.launches()
+    assert [arg(a, "-p") for a in launches] == ["run task 01", "run task 02", "run task 03"]
+    assert [arg(a, "--model") for a in launches] == ["sonnet", "opus", "sonnet"]
+    assert all("--session-id" in a for a in launches)
+    await harness.say("status")
+    assert harness.sent[-1] == (
+        "Idle.\nRecent:\ndemo · Task 03 — done\ndemo · Task 02 — done\ndemo · Task 01 — done"
+    )
+
+
+async def test_chain_pauses_at_review_and_continue_resumes_it(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO_MAP", json.dumps({"task 02": "review"}))
+    harness = await make_harness()
+    await harness.say("run demo 1-3")
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "REVIEW", "QUEUED"]
+    assert harness.chain_status() == "PAUSED"
+    review = harness.sent[-1]
+    assert review.startswith("❓ demo · Task 02 needs you:")
+    assert "1. Which port?" in review
+    assert "Chain 1 paused, 1 more waiting. Send: continue 1 · or clear" in review
+    assert len(harness.launches()) == 2  # task 03 did not start
+
+    await harness.say("status")
+    assert "Paused: chain 1 at demo · Task 02 (review), 1 waiting — continue 1" in harness.sent[-1]
+    await harness.say("queue")
+    assert "chain 1 · demo · Task 03 · Sonnet · medium (paused)" in harness.sent[-1]
+
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO_MAP", "{}")
+    await harness.say("continue 1")
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "DONE", "DONE"] and harness.chain_status() == "DONE"
+    resumed, fresh = harness.launches()[2:]
+    review_job = harness.bot.store.chain_jobs(1)[1]
+    assert arg(resumed, "--resume") == review_job.session_id
+    assert "without answering your questions" in arg(resumed, "-p")
+    assert arg(fresh, "-p") == "run task 03" and "--session-id" in fresh
+
+
+@pytest.mark.parametrize(("scenario", "state"), [("blocked", "BLOCKED"), ("invalid", "FAILED")])
+async def test_chain_pauses_on_blocked_and_failed(make_harness, monkeypatch, scenario, state):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO_MAP", json.dumps({"task 01": scenario}))
+    harness = await make_harness()
+    await harness.say("run demo 1,3")
+    await harness.settle()
+    assert harness.statuses() == [state, "QUEUED"] and harness.chain_status() == "PAUSED"
+    assert harness.sent[-1].startswith("⛔ demo · Task 01")
+    assert "Chain 1 paused, 1 more waiting. Send: continue 1 · or clear" in harness.sent[-1]
+
+    await harness.say("clear")
+    assert harness.sent[-1] == "🧹 Cleared 1 waiting job (1 chain closed)."
+    assert harness.statuses() == [state, "CANCELLED"] and harness.chain_status() == "CANCELLED"
+    await harness.say("continue 1")
+    assert harness.sent[-1] == "Chain 1 is cancelled, not paused."
+
+
+async def test_usage_limit_fails_the_job_and_holds_the_queue(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_limit")
+    harness = await make_harness()
+    await harness.say("run demo 1-2")
+    await harness.settle()
+    assert harness.statuses() == ["FAILED", "QUEUED"]
+    assert "⏸️ Queue held: usage limit, resets" in harness.sent[-1]
+    assert harness.bot.worker.held.startswith("usage limit")
+    await harness.say("run demo 3")  # a new chain waits too
+    assert "queue held (usage limit" in harness.sent[-1]
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.say("resume")
+    assert harness.sent[-1] == "🟢 Released — 2 jobs waiting."
+    await harness.settle()
+    assert harness.statuses(2) == ["DONE"]  # chain 1 stays paused at the failed job
+    assert harness.statuses(1) == ["FAILED", "QUEUED"]
+
+
+# --- stop, resume, cancel, clear ----------------------------------------------------------------
+
+
+async def test_stop_lets_the_current_job_finish_then_holds(make_harness, monkeypatch, tmp_path):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "gate")
+    harness = await make_harness()
+    await harness.say("run demo 1-2")
+    await harness.running()
+    await harness.say("stop")
+    assert harness.sent[-1] == (
+        "⏸️ Holding: demo · Task 01 finishes, then nothing new starts. Send resume to go on."
+    )
+    await harness.say("stop")
+    assert harness.sent[-1] == "Already held (stop). Send resume to release."
+    (tmp_path / "gate").touch()
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "QUEUED"] and harness.bot.worker.current is None
+    await harness.say("status")
+    assert "⏸️ Held: stop — send resume" in harness.sent[-1]
+    assert "Queue: 1 job waiting" in harness.sent[-1]
+    await harness.say("resume")
+    assert harness.sent[-1] == "🟢 Released — 1 job waiting."
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "DONE"]
+    await harness.say("resume")
+    assert harness.sent[-1] == "Not held."
+
+
+async def test_hold_survives_a_restart(make_harness):
+    first = await make_harness()
+    await first.say("stop")
+    await first.bot.shutdown()
+    second = await make_harness(keep_hello=True)
+    assert second.sent[0] == "🟢 CTC online\n⏸️ Queue held: stop. Send resume when ready."
+
+
+async def test_cancel_kills_the_current_job_and_pauses_the_chain(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    harness = await make_harness()
+    await harness.say("cancel")
+    assert harness.sent[-1] == "Nothing is running."
+    await harness.say("run demo 1-2")
+    job = await harness.running(pid=True)
+    await harness.say("cancel")
+    assert harness.sent[-1] == "Cancelling demo · Task 01…"
+    await harness.settle()
+    with pytest.raises(ProcessLookupError):
+        os.killpg(job.pid, 0)
+    assert harness.statuses() == ["CANCELLED", "QUEUED"] and harness.chain_status() == "PAUSED"
+    assert harness.sent[-1].startswith("⛔ demo · Task 01 cancelled")
+    assert "Chain 1 paused, 1 more waiting. Send: continue 1 · or clear" in harness.sent[-1]
+    await harness.say("status")
+    assert "Paused: chain 1 at demo · Task 01 (cancelled), 1 waiting" in harness.sent[-1]
+
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.say("continue")  # the only paused chain
+    await harness.settle()
+    assert harness.statuses() == ["CANCELLED", "DONE"] and harness.chain_status() == "DONE"
+
+
+async def test_clear_keeps_the_running_job_but_drops_the_rest(make_harness, blocking_run):
+    harness = await make_harness(run=blocking_run)
+    await harness.say("run demo 1-3")
+    await harness.running()
+    await harness.say("run demo 3")
+    await harness.say("clear")
+    assert harness.sent[-1] == (
+        "🧹 Cleared 3 waiting jobs (2 chains closed).\n"
+        "demo · Task 01 keeps running; send cancel to stop it."
+    )
+    blocking_run.release.set()
+    await harness.settle()
+    assert harness.statuses(1) == ["DONE", "CANCELLED", "CANCELLED"]
+    assert harness.statuses(2) == ["CANCELLED"]
+    assert len(blocking_run.specs) == 1
+    assert "next:" not in harness.sent[-1]
+
+
+# --- next ---------------------------------------------------------------------------------------
+
+
+async def test_next_runs_the_task_after_the_last_done_one(make_harness, monkeypatch):
+    harness = await make_harness()
+    await harness.say("next demo")
+    assert harness.sent[-1].startswith("⛔ CTC hasn't run any task of demo yet")
+    await harness.say("run demo 2")
+    await harness.settle()
+    await harness.say("next d")
+    await harness.settle()
+    assert [arg(a, "-p") for a in harness.launches()] == ["run task 02", "run task 03"]
+    await harness.say("next demo")
+    assert harness.sent[-1] == "✅ demo: every task after the last finished one is done."
+
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "review")
+    harness.bot.store.conn.execute("UPDATE jobs SET status = 'FAILED' WHERE task_no = '03'")
+    await harness.say("next demo")  # 03 failed last time → run it again
+    await harness.settle()
+    assert arg(harness.launches()[-1], "-p") == "run task 03"
+    await harness.say("next demo")
+    assert harness.sent[-1] == "⏳ demo · Task 03 is already review (chain 3). Send: continue 3"
+
+
+# --- trust warning ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_untrusted_folder_with_an_allowlist_gets_a_warning(
+    make_harness, blocking_run, tmp_path, trusted
+):
+    project = tmp_path / "proj"
+    (project / ".claude").mkdir()
+    (project / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["Bash(git add:*)"]}})
+    )
+    config = tmp_path / "claude-config"
+    config.mkdir()
+    folders = {str(project): {"hasTrustDialogAccepted": trusted}}
+    (config / ".claude.json").write_text(json.dumps({"projects": folders}))
+    harness = await make_harness(run=blocking_run)
+    await harness.say("run demo 1")
+    await harness.running()
+    warned = [t for t in harness.sent if "hasn't trusted" in t]
+    assert len(warned) == (0 if trusted else 1)
+    blocking_run.release.set()
+    await harness.settle()
+
+
+# --- restart recovery ---------------------------------------------------------------------------
+
+
+async def test_restart_reports_an_interrupted_job_and_continue_resumes_it(
+    make_harness, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    first = await make_harness()
+    await first.say("run demo 1-2")
+    job = await first.running(pid=True)
+    await asyncio.wait_for(first.bot.shutdown(), 30)
+    assert "shutting down" in first.sent[-1]
+    with pytest.raises(ProcessLookupError):
+        os.killpg(job.pid, 0)
+    # A crash leaves the same state as this shutdown: the job is still RUNNING in the database.
+    check = Store(first.tmp_path / "data" / DB_FILE)
+    assert check.running_job().id == job.id
+    check.close()
+
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    second = await make_harness(keep_hello=True)
+    assert second.sent[0] == (
+        "🟢 CTC online — 1 interrupted job, 1 queued\n"
+        "⚠️ demo · Task 01 was interrupted by the restart. Send: continue 1 · or clear"
+    )
+    await second.settle()
+    assert second.statuses() == ["INTERRUPTED", "QUEUED"] and second.chain_status() == "PAUSED"
+    assert len(second.launches()) == 1  # not rerun automatically
+    await second.say("status")
+    assert "Paused: chain 1 at demo · Task 01 (interrupted), 1 waiting" in second.sent[-1]
+
+    await second.say("continue 1")
+    await second.settle()
+    assert second.statuses() == ["DONE", "DONE"]
+    resumed = second.launches()[1]
+    assert arg(resumed, "--resume") == job.session_id
+    assert "was interrupted (bot restarted)" in arg(resumed, "-p")
+
+
+async def test_restart_kills_a_leftover_claude_process(make_harness, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
+    leftover = subprocess.Popen(
+        [str(tmp_path / "claude"), "-p", "run task 01"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    store = Store(tmp_path / "data" / DB_FILE)
+    _, (job,) = store.add_chain("demo", "run demo 1", [NewJob(1, "First", "sonnet", "medium")])
+    store.start_job(job.id)
+    store.set_pid(job.id, leftover.pid)
+    store.close()
+    try:
+        harness = await make_harness(keep_hello=True)
+        assert leftover.wait(timeout=10) is not None
+        assert harness.statuses() == ["INTERRUPTED"]
+        assert harness.sent[0].startswith("🟢 CTC online — 1 interrupted job, 0 queued")
+    finally:
+        if leftover.poll() is None:
+            leftover.kill()
+
+
+async def test_shutdown_kills_the_claude_process(make_harness, tmp_path):
     pid_file = tmp_path / "pid"
     wrapper = tmp_path / "hang"
     wrapper.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 60\n")
     wrapper.chmod(0o755)
     harness = await make_harness()
-    harness.bot.settings.claude_bin = str(wrapper)
+    harness.bot.worker._claude_bin = str(wrapper)
     await harness.say("run demo 1")
     while not (pid_file.exists() and pid_file.read_text().strip()):
         await asyncio.sleep(0.01)
     await asyncio.wait_for(harness.bot.shutdown(), 20)
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
-    assert harness.bot.current is None
+    assert harness.bot.worker.current is None
     assert "shutting down" in harness.sent[-1]
 
 
