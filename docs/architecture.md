@@ -181,7 +181,21 @@ class RunOutcome:
     num_turns: int | None
     duration_ms: int | None
     cost_usd: float | None           # notional on Pro; logged only
+    # added in task 03:
+    hold: bool                       # auth error / missing binary → global hold + alert
+    session_started: bool            # system/init seen → next launch uses --resume
+    model: str | None                # actual model from system/init
+    rate_limits: list[dict]          # every rate_limit_info seen (worker stores them in kv)
+    last_tool: str | None            # last tool call, redacted
+    raw_result: dict | None          # the final result line
+    wall_ms: int | None              # measured by CTC
 ```
+
+Implemented in `src/ctc/runner.py` as `run_task(spec: RunSpec, *, cancel=None, on_event=None)`.
+`cancel` (an `asyncio.Event`) gives outcome `cancelled`. Cancelling the asyncio task kills the group
+and re-raises. `on_event` sees every stream line (for live `status` and `kv.rate_limit`). A usage-limit
+`rejected` event only counts when the run didn't finish cleanly (`is_error: false` with a result wins).
+The §6 run rules live in `src/ctc/run_rules.md`. The tests use the fake CLI in `tests/fake_claude.py`.
 
 ## 5. Result protocol (D13)
 

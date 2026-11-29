@@ -1,0 +1,228 @@
+"""A fake `claude` CLI for runner tests.
+
+Selected with CLAUDE_BIN (through a small wrapper script, see tests/test_runner.py). Behaviour:
+
+- FAKE_CLAUDE_SCENARIO: which scenario to play (see SCENARIOS below). Default "done".
+- FAKE_CLAUDE_SCENARIO_FILE: JSON file {"scenario": ..., "result": {...}}, overrides it.
+- FAKE_CLAUDE_LOG: file; each call appends {"argv": [...], "env_keys": [...]}.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+import time
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def arg(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def session_of(argv: list[str]) -> str:
+    fallback = "00000000-0000-4000-8000-000000000000"
+    return arg(argv, "--session-id") or arg(argv, "--resume") or fallback
+
+
+def init(argv: list[str]) -> None:
+    emit(
+        {
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_of(argv),
+            "model": f"claude-{arg(argv, '--model')}-5-5",
+            "permissionMode": arg(argv, "--permission-mode"),
+            "cwd": os.getcwd(),
+        }
+    )
+
+
+def rate_limit(status: str = "allowed", resets_at: int = 1796112000) -> None:
+    emit(
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": status,
+                "resetsAt": resets_at,
+                "rateLimitType": "five_hour",
+                "utilization": 1.0 if status == "rejected" else 0.2,
+            },
+        }
+    )
+
+
+def tool_use(name: str, inp: dict) -> None:
+    emit(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": name, "input": inp}]
+            },
+        }
+    )
+
+
+def result(argv: list[str], **kw) -> None:
+    base = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "",
+        "session_id": session_of(argv),
+        "num_turns": 4,
+        "terminal_reason": "completed",
+        "api_error_status": None,
+        "duration_ms": 1234,
+        "total_cost_usd": 0.01,
+        "permission_denials": [],
+    }
+    base.update(kw)
+    emit(base)
+
+
+def structured(argv: list[str], so: dict, **kw) -> None:
+    result(argv, result=json.dumps(so), structured_output=so, **kw)
+
+
+def ok(status: str, questions: list[str] | None = None, summary: str = "All good.") -> dict:
+    return {
+        "status": status,
+        "summary": summary,
+        "questions": questions or [],
+        "commit": "abc1234" if status == "DONE" else None,
+        "tests": "3 passed, 0 failed",
+    }
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    scenario = os.environ.get("FAKE_CLAUDE_SCENARIO", "done")
+    custom: dict | None = None
+    if path := os.environ.get("FAKE_CLAUDE_SCENARIO_FILE"):
+        with open(path) as f:
+            data = json.load(f)
+        scenario = data.get("scenario", scenario)
+        custom = data.get("result")
+    if path := os.environ.get("FAKE_CLAUDE_LOG"):
+        with open(path, "a") as f:
+            f.write(json.dumps({"argv": argv, "env_keys": sorted(os.environ)}) + "\n")
+
+    if scenario == "no_conversation" and "--resume" in argv:
+        sys.stderr.write(f"No conversation found with session ID: {session_of(argv)}\n")
+        return 1
+    if scenario == "bad_flag":
+        sys.stderr.write("error: unknown option '--bogus'\n")
+        return 1
+    if scenario == "killed":
+        init(argv)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    init(argv)
+    rate_limit("rejected" if scenario == "usage_limit" else "allowed")
+
+    if scenario in ("done", "no_conversation"):
+        tool_use("Bash", {"command": "uv run pytest"})
+        structured(argv, ok("DONE"))
+    elif scenario == "custom":
+        structured(argv, custom or ok("DONE"))
+    elif scenario == "review":
+        structured(argv, ok("REVIEW", ["Which port?", "Keep the old API?"], "Need input."))
+    elif scenario == "review_no_questions":
+        structured(argv, ok("REVIEW"))
+    elif scenario == "blocked":
+        denial = {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "mkdir x"}}
+        structured(argv, ok("BLOCKED", summary="Need Bash(mkdir x)."), permission_denials=[denial])
+    elif scenario == "text_json":  # no structured_output, but result text is the JSON
+        result(argv, result=json.dumps(ok("DONE")))
+    elif scenario == "invalid":
+        result(argv, result="I finished, I think. Bye!")
+    elif scenario == "invalid_schema":
+        result(argv, structured_output={"status": "MAYBE", "summary": "x"})
+    elif scenario == "transient":
+        result(
+            argv,
+            is_error=True,
+            result="API Error: Connection refused (ECONNREFUSED)",
+            terminal_reason="api_error",
+            num_turns=1,
+        )
+        return 1
+    elif scenario == "overloaded":
+        result(
+            argv,
+            is_error=True,
+            result="API Error: Overloaded",
+            terminal_reason="api_error",
+            api_error_status=529,
+        )
+        return 1
+    elif scenario == "usage_limit":
+        result(
+            argv,
+            is_error=True,
+            result="You've hit your session limit · resets 3pm",
+            terminal_reason="api_error",
+            api_error_status=429,
+        )
+        return 1
+    elif scenario == "usage_limit_text":  # no rejected event: reset time from the text
+        result(
+            argv,
+            is_error=True,
+            result="Usage limit reached · resets 11:30pm (Europe/Berlin)",
+            terminal_reason="api_error",
+            api_error_status=429,
+        )
+        return 1
+    elif scenario == "auth":
+        result(
+            argv,
+            is_error=True,
+            result="Invalid API key · Please run /login",
+            terminal_reason="api_error",
+            api_error_status=401,
+        )
+        return 1
+    elif scenario == "unknown_model":
+        result(
+            argv,
+            is_error=True,
+            result="There's an issue with the selected model",
+            terminal_reason="api_error",
+            api_error_status=404,
+        )
+        return 1
+    elif scenario == "max_turns":
+        result(
+            argv,
+            subtype="error_max_turns",
+            is_error=True,
+            terminal_reason="max_turns",
+            errors=["Reached maximum number of turns (3)"],
+        )
+        return 1
+    elif scenario == "no_result":
+        return 0
+    elif scenario == "big_line":
+        tool_use("Write", {"file_path": "x.txt", "content": "y" * 300_000})
+        structured(argv, ok("DONE"))
+    elif scenario in ("hang", "hang_ignore_term"):
+        if scenario == "hang_ignore_term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        tool_use("Bash", {"command": "python3 long_job.py"})
+        while True:
+            time.sleep(0.1)
+    else:
+        sys.stderr.write(f"fake_claude: unknown scenario {scenario}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
