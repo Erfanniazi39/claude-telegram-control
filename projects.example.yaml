@@ -1,9 +1,12 @@
 # Copy to ~/.config/ctc/projects.yaml and use your own paths.
 # The format is a draft until the project registry is built.
+# `model` and `effort` are temporary: they will come from each project's task table.
 projects:
   - name: example
     path: /path/to/example-project
     aliases: [ex]
+    model: sonnet          # default sonnet
+    effort: medium         # low|medium|high|xhigh|max, default medium
     timeout_minutes: 90
   - name: another
     path: /path/to/another-project

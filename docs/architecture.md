@@ -41,7 +41,8 @@ All live in `src/ctc/`. One asyncio event loop; the runner uses `asyncio.create_
 | `registry.py` | 05 | Load `projects.yaml`; parse a project's CLAUDE.md task table → `(no, title, model, effort, depends)`. |
 | `db.py` + `migrations/*.sql` | 06 | SQLite connection, migrations, typed queries. |
 | `worker.py` | 06 | The scheduling loop and the state machine (§3). |
-| `notifier.py` | 04/06 | Message formats (§9) and redaction. |
+| `notifier.py` | 04/06 | Message formats (§9), splitting, redaction and sending. |
+| `projects.py` | 04 | Temporary `projects.yaml` loader for single runs; `registry.py` replaces it. |
 | `answers.py` | 07 | Questions list, answer parsing, building resume prompts. |
 | `retry.py` | 08 | Backoff and limit-wait policy (§7). |
 

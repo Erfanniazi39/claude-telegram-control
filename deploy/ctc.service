@@ -11,10 +11,16 @@ After=network-online.target
 Type=simple
 WorkingDirectory=/path/to/claude-telegram-control
 ExecStart=%h/.local/bin/uv run python -m ctc
+# Behind a proxy? A user service doesn't see your shell's variables. Both the bot and claude
+# need them:
+# Environment=HTTPS_PROXY=http://127.0.0.1:<port> HTTP_PROXY=http://127.0.0.1:<port>
 Restart=on-failure
 RestartSec=10
 # Exit code 2 means bad configuration: restarting will not help.
 RestartPreventExitStatus=2
+# On stop, signal only the bot: it ends a running claude itself (up to 40 s).
+KillMode=mixed
+TimeoutStopSec=60
 
 [Install]
 WantedBy=default.target

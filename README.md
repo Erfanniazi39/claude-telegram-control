@@ -4,8 +4,9 @@ A self-hosted Telegram bot that runs [Claude Code](https://docs.claude.com/en/do
 tasks headless (`claude -p`) in any registered project, with each task's model and effort, and
 reports the result back to Telegram.
 
-> **Status: early development.** Only the project skeleton and configuration loading exist.
-> There is no bot yet: `python -m ctc` checks the configuration, prints the version and exits.
+> **Status: early development.** The bot can run one task at a time. There is no queue yet, no
+> task-table parsing (model and effort come from `projects.yaml`) and no way to answer a task's
+> questions from Telegram.
 
 ## Why
 
@@ -62,8 +63,22 @@ cp projects.example.yaml ~/.config/ctc/projects.yaml
 
 ```bash
 uv run python -m ctc --version
-uv run python -m ctc            # exits with code 2 if the configuration is incomplete
+uv run python -m ctc            # starts the bot; exits with code 2 if the configuration is wrong
 ```
+
+In your private chat with the bot (plain text or `/slash`):
+
+| Message | Action |
+|---|---|
+| `ping` | Alive check |
+| `help` | Command list |
+| `status` | Current run, last tool and recent results |
+| `run <project> <N>` | Run `claude -p "run task NN"` in that project's folder |
+
+Behind a proxy, set `HTTPS_PROXY` (or `ALL_PROXY`) in the environment; the systemd unit needs it
+as an `Environment=` line.
+
+Messages sent while the bot is offline are dropped, so an old `run` never starts later.
 
 A systemd user unit template is in [`deploy/ctc.service`](deploy/ctc.service).
 

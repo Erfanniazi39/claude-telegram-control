@@ -259,7 +259,7 @@ def _handle_line(raw: _Raw, line: bytes, on_event: EventCallback | None) -> None
         content = (obj.get("message") or {}).get("content") or []
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
-                raw.last_tool = _describe_tool(block)
+                raw.last_tool = describe_tool(block)
     elif kind == "rate_limit_event":
         info = obj.get("rate_limit_info")
         if isinstance(info, dict):
@@ -273,7 +273,7 @@ def _handle_line(raw: _Raw, line: bytes, on_event: EventCallback | None) -> None
             log.exception("on_event callback failed")
 
 
-def _describe_tool(block: dict) -> str:
+def describe_tool(block: dict) -> str:
     name = str(block.get("name", "?"))
     inp = block.get("input") or {}
     detail = ""
