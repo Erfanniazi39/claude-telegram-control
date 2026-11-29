@@ -6,7 +6,8 @@ reports the result back to Telegram.
 
 > **Status: early development.** The bot queues tasks and chains across projects in SQLite and runs
 > them one at a time, with the model and effort from each project's task table. A task's questions can be
-> answered from Telegram. There is no automatic retry after errors or usage limits yet.
+> answered from Telegram. Connection errors are retried, usage limits are waited out, and a run cut
+> off by a restart resumes on its own.
 
 ## Why
 
@@ -18,7 +19,7 @@ designed to start a fresh process per task instead, so that it can:
 - queue and chain tasks, pausing when a task has questions
 - retry and resume after connection errors and usage limits
 
-These are goals, not finished features.
+All four work now, but the project is young: expect rough edges.
 
 ## Requirements
 
@@ -58,6 +59,8 @@ cp projects.example.yaml ~/.config/ctc/projects.yaml
 | `CTC_DATA_DIR` | no | `~/.local/share/ctc` |
 | `CTC_PROJECTS_FILE` | no | `~/.config/ctc/projects.yaml` |
 | `CLAUDE_BIN` | no | `claude` |
+| `CTC_RETRY_BACKOFF_MINUTES` | no | `2,10,30` (waits before each retry; three values = three retries) |
+| `CTC_LIMIT_PROBE_MINUTES` | no | `30` (usage limit with an unknown reset time: try again this often) |
 
 ## Run
 
@@ -82,8 +85,8 @@ In your private chat with the bot (plain text or `/slash`):
 | `skip <project> <N>` | Leave a paused task and go on with its chain |
 | `next <project>` | Queue the task after the last one CTC saw finish |
 | `queue` · `clear` | Show / remove waiting jobs |
-| `stop` · `resume` | Let the current job finish, then hold / release the hold |
-| `cancel` | Kill the current job |
+| `stop` · `resume` | Let the current job finish, then hold / release the hold (`resume` also ends a usage-limit wait early) |
+| `cancel` | Kill the current job, or drop one waiting to retry |
 | `continue <chain>` | Resume a paused chain (resumes the paused task's session) |
 
 Each project needs a "Task table" heading in its `CLAUDE.md`; see `projects.example.yaml`.
@@ -91,7 +94,21 @@ Open `claude` once in each project folder and accept the trust prompt: until the
 ignores the project's `.claude/settings.json` allowlist, and the bot warns about it.
 
 Jobs live in `$CTC_DATA_DIR/ctc.db` and survive a restart. A job that was running when the bot
-stopped is reported as interrupted; send `continue <chain>` to resume it.
+stopped resumes its session automatically; if the project has uncommitted changes, it is told to check
+them and finish or clean up. A job that keeps getting cut off by restarts stops after the third time.
+
+When something goes wrong unattended:
+
+- **Connection error, API overloaded, 5xx, claude killed:** retried after 2, 10 and 30 minutes,
+  resuming the same session. You get one ⏳ message, then the result or a ⛔ when it gives up.
+- **Wall-clock timeout** (`timeout_minutes` in `projects.yaml`): retried once, then ⛔.
+- **Usage limit:** the whole queue pauses until the reset time (+2 min) and then continues
+  (`⏸️ Usage limit — resuming at HH:MM`). If the reset time is unknown, the waiting job is simply tried
+  again every 30 minutes; a rejected try uses no usage.
+- **Task failures and config errors** (failed tests, max turns, unknown model, bad login) are never
+  retried automatically.
+- **Telegram unreachable:** work continues; messages are stored and sent in order once Telegram
+  is reachable again, marked `🕓 from HH:MM` if they are late.
 
 Behind a proxy, set `HTTPS_PROXY` (or `ALL_PROXY`) in the environment; the systemd unit needs it
 as an `Environment=` line.

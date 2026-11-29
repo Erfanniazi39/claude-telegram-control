@@ -43,7 +43,7 @@ All live in `src/ctc/`. One asyncio event loop; the runner uses `asyncio.create_
 | `worker.py` | 06 | The scheduling loop and the state machine (§3). |
 | `notifier.py` | 04/06 | Message formats (§9), splitting, redaction and sending. |
 | `answers.py` | 07 | Questions list, answer parsing, building resume prompts. |
-| `retry.py` | 08 | Backoff and limit-wait policy (§7). |
+| `retry.py` | 08 | Backoff and limit-wait policy (§7): `RetryPolicy`, `plan_outcome()` → finish / retry / limit. |
 
 Dependency direction: `bot → worker → runner`, `worker → db`, `worker → notifier → bot (send)`.
 The runner knows nothing about Telegram or SQLite so it can be tested alone with a fake `claude` script.
@@ -60,12 +60,12 @@ one, so every job has a chain.
 |---|---|---|
 | `QUEUED` | Waiting for the worker. | no |
 | `RUNNING` | `claude` process is alive. At most one job is RUNNING. | no |
-| `RETRY_WAIT` | Transient failure; will resume the same session at `not_before`. | no |
-| `LIMIT_WAIT` | Usage limit; will resume the same session at `not_before` (the reset time). | no |
+| `RETRY_WAIT` | Transient failure, first timeout, or found RUNNING at startup; will resume the same session at `not_before`. Nothing else starts meanwhile (D35). | no |
+| `LIMIT_WAIT` | Usage limit; will resume the same session at `not_before` (reset + 120 s, or the next probe). The whole queue is paused. | no |
 | `REVIEW` | Run finished and asks the owner questions. Chain paused. | waits for owner |
 | `BLOCKED` | Run can't proceed (denied permission, missing dependency…). Chain paused. | waits for owner |
 | `FAILED` | Run failed (tests, no result, timeout, retries exhausted, config error). Chain paused. | waits for owner |
-| `INTERRUPTED` | Found `RUNNING` at startup (crash or restart mid-run). Chain paused; `continue` resumes the session. Task 06 interim: task 08 turns this into an automatic `RETRY_WAIT`. | waits for owner |
+| `INTERRUPTED` | Legacy (tasks 06–07): found `RUNNING` at startup. Since task 08 no longer created (startup uses `RETRY_WAIT`); old rows still work with `continue` / `skip`. | waits for owner |
 | `DONE` | Task finished. | yes |
 | `CANCELLED` | Cancelled or skipped by the owner. `cancel_reason` says which. | yes |
 
@@ -77,15 +77,15 @@ one, so every job has a chain.
 | `QUEUED` | `RUNNING` | Job is the next eligible one (§3 "Picking") and the worker is idle, not held, not limit-paused | worker |
 | `QUEUED` | `CANCELLED` | `clear` (reason `cleared`) | bot |
 | `RUNNING` | `DONE` / `REVIEW` / `BLOCKED` / `FAILED` | Run ended with a valid structured result; state = its `status` | runner → worker |
-| `RUNNING` | `FAILED` | Task failure or config error (§7), or a valid `REVIEW` with no questions | runner → worker |
-| `RUNNING` | `RETRY_WAIT` | Transient error and `attempts < 3` | runner → worker |
-| `RUNNING` | `FAILED` | Transient error and `attempts == 3` (reason `retries exhausted`) | worker |
-| `RUNNING` | `LIMIT_WAIT` | Usage limit detected (§7) | runner → worker |
+| `RUNNING` | `FAILED` | Task failure or config error (§7), or a valid `REVIEW` with no questions. Never retried | runner → worker |
+| `RUNNING` | `RETRY_WAIT` | Transient error and `attempts < 3`, or the first timeout (§7.2) | worker (`retry.py`) |
+| `RUNNING` | `FAILED` | Transient error and `attempts == 3` (reason `transient error, gave up after 3 retries: …`), or a second timeout | worker |
+| `RUNNING` | `LIMIT_WAIT` | Usage limit detected (§7); the queue is paused (kv `limit_pause`) | worker |
 | `RUNNING` | `CANCELLED` | `cancel` (reason `cancelled`; process group killed). The chain pauses if jobs are left | bot → worker |
-| `RUNNING` | `INTERRUPTED` | Found RUNNING at startup (bot crashed or restarted mid-run); a leftover `claude` group is killed. **Task 06 interim**, until 08 | recovery |
-| `RUNNING` | `RETRY_WAIT` | Found RUNNING at startup. `not_before = now` (**from task 08**) | recovery |
-| `RETRY_WAIT` / `LIMIT_WAIT` | `RUNNING` | `not_before` reached and job is next eligible | worker |
-| `RETRY_WAIT` / `LIMIT_WAIT` | `CANCELLED` | `clear` or `cancel` | bot |
+| `RUNNING` | `RETRY_WAIT` | Found RUNNING at startup: `not_before = now`, reason `bot restarted`, leftover `claude` group killed (§7.3) | recovery |
+| `RUNNING` | `FAILED` | Found RUNNING at startup for the 3rd time in a row (`interrupted by 3 restarts in a row`) | recovery |
+| `RETRY_WAIT` / `LIMIT_WAIT` | `RUNNING` | `not_before` reached, no hold, no limit pause | worker |
+| `RETRY_WAIT` / `LIMIT_WAIT` | `CANCELLED` | `clear`, or `cancel` while nothing runs (chain pauses if jobs are left) | bot |
 | `REVIEW` | `QUEUED` | Owner answered all questions (`answer` or reply). Resume prompt carries the answers | bot (07) |
 | `REVIEW` / `BLOCKED` / `FAILED` / `INTERRUPTED` | `QUEUED` | `continue <chain>`: re-run the same task by resuming its session; `attempts` reset to 0 | bot |
 | `REVIEW` / `BLOCKED` / `FAILED` / `INTERRUPTED` | `CANCELLED` | `skip <p> N` (reason `skipped`); chain resumes with the next job | bot |
@@ -106,10 +106,12 @@ Jobs of a paused chain stay `QUEUED` but are not eligible.
 
 The worker is idle when no job is RUNNING. Then, unless the global hold (`stop`) or a limit pause is on:
 
-1. Due `LIMIT_WAIT` / `RETRY_WAIT` jobs first (`not_before <= now`), oldest `not_before` first. They were
-   already started, so finishing them keeps chain order.
+1. If any job is in `LIMIT_WAIT` / `RETRY_WAIT`, it is the only candidate: it runs when its
+   `not_before` is reached, and nothing else starts before it (D35). It was already started and its
+   working tree may be half-done, and an outage that stopped it would stop the next job too.
 2. Otherwise the `QUEUED` job with the lowest `(chain.created_at, job.position)` whose chain is `ACTIVE`
-   and which is the first non-terminal job of its chain.
+   and which is the first non-terminal job of its chain. Before launching it, the stored rate-limit
+   windows are checked (§7.1).
 
 So chains run in the order they were created, and a chain never runs two jobs at once.
 `stop` lets the RUNNING job finish, then holds; `resume` releases. The hold is stored in `kv` so it
@@ -123,10 +125,11 @@ REVIEW endings and `tg_messages.round` records which round a ❓ asked, so a rep
 rejected (migration `0002`). A ❓ that never arrived is sent again at startup; `questions` sends one
 replyable message per job. A job whose chain was cleared can't be answered.
 
-**Until task 08 (implemented in task 06):** a transient error ends the job `FAILED` (chain paused); a
-usage limit ends it `FAILED` and sets the hold (`usage limit, resets HH:MM`); an auth or missing-binary
-config error also sets the hold. `resume` releases it. A job's model and effort are copied from the task
-table at enqueue, so later table edits don't change jobs already queued.
+**Holds and pauses (task 08).** An auth or missing-binary config error ends the job `FAILED` and sets the
+hold; `resume` releases it. A usage limit no longer fails the job: it waits in `LIMIT_WAIT` and the queue is
+paused until the reset (§7.1); `resume` ends that pause early and tries now. All waiting runs on the
+store's clock (injectable), so the tests move time instead of sleeping. A job's model and effort are
+copied from the task table at enqueue, so later table edits don't change jobs already queued.
 
 ### Session handling (D14)
 
@@ -141,7 +144,8 @@ table at enqueue, so later table edits don't change jobs already queued.
 
 | Why | Prompt sent with `--resume` |
 |---|---|
-| Retry / restart / limit wait | `CTC: the previous run of task NN was interrupted (<reason>). Continue the task from where you stopped. First check git status, recent commits and the tracker task, so you don't redo or duplicate finished steps.` |
+| Retry / restart / limit wait | `CTC: the previous run of task NN was interrupted (<reason>). Continue the task from where you stopped. First check git status, recent commits and the tracker task, so you don't redo or duplicate finished steps.` (`<reason>` e.g. `transient error: API Error: …`, `timeout: …`, `usage limit`, `bot restarted`). A retry whose session never started reruns the first-launch prompt |
+| Restart, dirty working tree | `CTC: you were interrupted while working on task NN (the bot restarted), and the working tree has uncommitted changes. Check git status and git diff first: finish the task if the changes are yours and sound, or clean up what is half-done, then continue per CLAUDE.md. …` |
 | Answers (07) | `CTC: the owner answered your questions for task NN.` + each question with its answer + `Continue the task per CLAUDE.md. …`. If the session is gone: the first-launch prompt plus the same block, and the owner is told |
 | `continue` after BLOCKED/FAILED | `CTC: the owner says continue task NN.` + optional owner note. `Re-check what blocked you before retrying.` |
 
@@ -300,8 +304,8 @@ Checked top to bottom; the first match wins.
 | # | Signal | Class | Action |
 |---|---|---|---|
 | 1 | CTC killed it for `cancel` | cancelled | `CANCELLED` |
-| 2 | CTC killed it for wall-clock timeout | task failure | `FAILED` (`timeout after N min`); `continue` resumes it |
-| 3 | `rate_limit_event.status == "rejected"` seen, or `is_error` with `api_error_status == 429` and text matching `usage limit\|hit your .*limit\|limit reached` | usage limit | `LIMIT_WAIT` until `resetsAt + 120 s` (§7.1). Pause the whole worker. Doesn't count as an attempt |
+| 2 | CTC killed it for wall-clock timeout | timeout | `RETRY_WAIT` once (like transient, §7.2); a second timeout → `FAILED` (`timeout after N min, again after a retry`) |
+| 3 | `rate_limit_event.status == "rejected"` seen, or `is_error` with `api_error == "usage_limit_reached"`, or `api_error_status == 429` and text matching `usage limit\|hit your .*limit\|limit reached` | usage limit | `LIMIT_WAIT` until `resetsAt + 120 s` (§7.1). Pause the whole worker. Doesn't count as an attempt |
 | 4 | `is_error`, `api_error_status` 401/403, or text matching `/login\|authentication\|oauth token` | config (auth) | `FAILED` + global hold + alert "run `claude /login` on the PC, then `resume`" |
 | 5 | `is_error`, `api_error_status == 404` (unknown model) | config | `FAILED` (`unknown model <m>`); chain paused |
 | 6 | `is_error`, `terminal_reason == "api_error"`, status null / 408 / 409 / 429 (no limit text) / 5xx / 529 | transient | `RETRY_WAIT` (§7.2) |
@@ -322,28 +326,63 @@ Checked top to bottom; the first match wins.
 - Every `rate_limit_event` is stored in `kv.rate_limit` (latest per window: utilization, status, resetsAt).
 - **Before starting a job:** if a stored window has `status == "rejected"` and its `resetsAt` is in the
   future, don't start; set a limit pause until `resetsAt + 120 s`.
-- **On a hit:** the job goes to `LIMIT_WAIT` with `not_before = resetsAt + 120 s`. Reset time source, in
-  order: `rate_limit_event.resetsAt` (the `rateLimitType` window that is `rejected`) → a time parsed from
-  "resets …" in the text → now + 30 min, then re-probe. While paused, nothing else starts.
+- **On a hit:** the job goes to `LIMIT_WAIT` with `not_before = resetsAt + 120 s` and kv `limit_pause`
+  `{until, known}` pauses the whole queue. Reset time source, in order: `rate_limit_event.resetsAt` (the
+  window that is `rejected`) → a time parsed from "resets …" in the text → unknown (`reset_at = None`):
+  probe every 30 min (`CTC_LIMIT_PROBE_MINUTES`). A reset time already in the past also counts as unknown.
+  Message: `⏸️ Usage limit — resuming at HH:MM` (or `reset time unknown, checking at HH:MM and every 30 min`).
+- **The probe (D36)** is the waiting job itself: at the probe time CTC resumes its session as usual. If the
+  limit is still on, the API rejects the first request (429), which uses no usage, and the job goes back
+  to `LIMIT_WAIT` silently (a newly reported reset time is used and announced). If the limit is gone, the
+  "probe" is the real work. No cheaper check exists: `claude auth status` reports no usage, and a separate
+  tiny `claude -p` probe would spend ~16k (cached) system-prompt tokens every time it succeeds. Cost: one
+  extra "interrupted (usage limit)" turn in the session per rejected probe.
+- **`resume`** during the pause lifts it and makes the `LIMIT_WAIT` job due now.
 - **Warnings:** the first time a window reports `allowed_warning` (or utilization ≥ 0.75) per reset
-  period, send `⚠️ Usage: 7-day window at 76%, resets Tue 11:30` once.
-- The exact usage-limit error text is **[unverified]**. Task 08 must keep the matcher loose and log the
-  raw result line the first time a limit is hit, so this doc can be corrected.
+  period, send `⚠️ Usage: 7-day window at 76%, resets Tue 11:30` once (kv `usage_warned`). `status` shows
+  the latest utilization per window (kv `rate_limit`).
+- The usage-limit shape is **verified** (first real hit 2026-11-29, cli-findings §6): a `rejected` event
+  with `resetsAt`, then `api_error_status: 429`, `api_error: "usage_limit_reached"`, text
+  `You've hit your 5-hour limit · resets 3:10pm (Asia/Tehran)`, zero tokens. The runner checks the event,
+  then `api_error`, then the loose text matcher. Every hit still logs the raw result line (WARNING,
+  redacted) and stores it as an `events` row of kind `limit_raw`.
 
 ### 7.2 Transient retries
 
-Backoff before attempt 2, 3 and 4: 2 min, 10 min, 30 min (`attempts` counts retries; max 3). The CLI
-already retries one request for ~3 min, so an outage that reaches CTC is real. Each retry resumes the
-session with the "interrupted" prompt. After 3 retries → `FAILED` (`retries exhausted: <last reason>`).
+Backoff before attempt 2, 3 and 4: 2 min, 10 min, 30 min (`attempts` counts retries; the number of values
+in `CTC_RETRY_BACKOFF_MINUTES`, default `2,10,30`, is the maximum). The CLI already retries one request
+for ~3 min, so an outage that reaches CTC is real. Each retry resumes the session with the "interrupted"
+prompt (or reruns the first prompt if the session never started). One `⏳` message on the first retry;
+later retries, and the relaunch itself, are silent until the job ends. After 3 retries → `FAILED`
+(`transient error, gave up after 3 retries: <last reason>`) with the chain hints. A wall-clock timeout
+is retried the same way once (`jobs.timeouts`), then `FAILED`. `continue` and answers reset both counters.
 
 ### 7.3 Restart recovery
 
-Task 06 interim: at startup, any job in `RUNNING` → `INTERRUPTED` (reason `bot restarted`, chain paused,
-leftover `claude` group killed, reported in the 🟢 message); the owner sends `continue <chain>`.
-Target (task 08): at startup: run migrations; any job in `RUNNING` → `RETRY_WAIT`, `not_before = now`, reason `bot
-restarted` (counts as an attempt only if it happens 3 times in a row for the same job); kill a leftover
-process group if its `pid` still runs a `claude` process. Then send
-`🟢 CTC online — N interrupted job(s) recovered, M queued`.
+At startup (task 08): run migrations; kill a leftover process group if its `pid` still runs a `claude`
+process; then every job in `RUNNING` → `RETRY_WAIT`, `not_before = now`, reason `bot restarted`, not
+counted as a retry. `jobs.restarts` counts restarts in a row (reset when a launch ends normally); the 3rd
+→ `FAILED` (`interrupted by 3 restarts in a row`, chain paused) so a job that keeps killing the bot can't
+loop. If `git status --porcelain` in the project lists anything, the resume prompt asks to finish or clean
+up (§3). `RETRY_WAIT` / `LIMIT_WAIT` jobs and the limit pause are already in the DB and simply continue.
+The 🟢 message reports it all:
+
+```
+🟢 CTC online — 1 interrupted job recovered, 2 queued
+🔁 nba · Task 08 was interrupted by the restart and resumes now. Its project has uncommitted changes, so it will check git status and finish or clean up.
+⏳ nba · Task 05 retries at 14:30 (transient error: …).
+⏸️ Usage limit — resuming at 17:05. Send resume to try now.
+```
+
+### 7.4 Telegram unreachable (task 08, D38)
+
+The worker never waits for Telegram. A message part that fails with a network error (after the usual 3
+tries) goes to the SQLite `outbox` table (redacted), and so does every later message while the outbox is
+not empty, so order is kept. A background task retries every 30 s; any incoming update (proof the network
+is back) flushes the outbox before the bot replies. A part delivered ≥ 2 min late starts with
+`🕓 from HH:MM:`. Parts Telegram refuses for good (400/403) are dropped, as before. A queued ❓ is mapped
+to its job when it is delivered, and counts as sent, so a restart doesn't send it twice. At most 500 parts
+are kept (oldest dropped). Polling itself is PTB's: it keeps retrying `getUpdates` while offline.
 
 ## 8. SQLite schema (task 06)
 
@@ -446,6 +485,10 @@ CREATE TABLE kv (                               -- small global state
 `jobs_one_running` enforces "one job at a time" in the database itself. Implemented in
 `src/ctc/migrations/0001_init.sql` and `src/ctc/db.py` (task 06).
 
+`0002_question_rounds.sql` (task 07): `jobs.review_round`, `tg_messages.round`.
+`0003_retries_outbox.sql` (task 08): `jobs.timeouts`, `jobs.restarts`, and
+`outbox (id, created_at, text, job_id, round)` for messages waiting for Telegram (§7.4).
+
 ## 9. Telegram protocol
 
 Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything else is ignored silently
@@ -461,8 +504,8 @@ Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything e
 | `run <p> N-M` · `run <p> N,M,K` | Chain. It pauses on REVIEW, BLOCKED or FAILED | 06 |
 | `next <p>` | Run the next unfinished task (rule below) | 06 |
 | `queue` · `clear` | Show / empty waiting jobs (`clear` also closes paused chains) | 06 |
-| `stop` · `resume` | Finish the current job, then hold / release the hold | 06 |
-| `cancel` | Kill the current job now | 06 |
+| `stop` · `resume` | Finish the current job, then hold / release the hold; `resume` also ends a usage-limit pause and tries now (08) | 06 |
+| `cancel` | Kill the current job now; with nothing running, cancel a job waiting in `RETRY_WAIT`/`LIMIT_WAIT` (08) | 06 |
 | `continue <chain>` | Resume a paused chain (re-runs the paused task by resuming its session); without a number when exactly one chain is paused | 06 |
 | `projects` · `tasks <p>` | List projects / a project's task table | 05 |
 | `questions` | Everything waiting for the owner's input | 07 |
@@ -488,12 +531,13 @@ open job (queued, running or in a paused chain) it says so instead of queueing i
 - Done: `✅ nba · Task 08 done — <1–2 sentences> · tests 42 passed · commit abc123 · 14 min · next: 09 (Sonnet · medium)`
 - Review: `❓ nba · Task 02 needs you:` + numbered questions + "chain paused, reply to answer"
 - Blocked/failed: `⛔ nba · Task 08 blocked — <reason>` + how to continue (`continue 12` / `skip nba 8`)
-- Retry: `⏳ nba · Task 08 — connection error, retrying at 14:30 (1/3)`
-- Usage limit: `⏸️ Usage limit — queue resumes at 17:05`
+- Retry (first retry only): `⏳ nba · Task 08 — transient error: API Error: Connection refused. Retrying at 14:30 (1/3). Next message when it ends or gives up.`
+- Usage limit: `⏸️ Usage limit — resuming at 17:05` + `nba · Task 08 waits; nothing else starts until then. Send resume to try earlier.`
+- Late message from the outbox: `🕓 from 14:02: <original text>`
 - Usage warning (new): `⚠️ Usage: 7-day window at 76%, resets Tue 11:30`
 - Denials (new, appended to any outcome): `🔐 denied: Bash(docker compose up)`
 - Permission request (P4, task 10): `🔐 nba · Task 08 wants to run: Bash(docker compose up)` + [Allow once] [Deny] [Deny + stop]
-- Bot restarted: `🟢 CTC online — 1 interrupted job, 3 queued` + one line per interrupted job with `continue <chain>`
+- Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued` + one line per recovered job (§7.3)
 - Chain hints (task 06), appended to outcomes: `Chain 4 paused, 2 more waiting. Send: continue 4 · or clear`,
   `🏁 Chain 4 done: 3/3 tasks.`; ▶️ shows `chain 4 (2/3)` for chains of more than one task
 
@@ -570,3 +614,7 @@ onboarding template ships a starter allowlist. CTC never passes `bypassPermissio
 | D16 | CTC enforces the wall-clock timeout (process group kill) and passes `--max-turns`; the CLI has no timeout flag. |
 | D17 | Permissions until task 10: `--permission-mode acceptEdits` (per-project `manual` option) + `--permission-prompts none`; denials surface in messages. Child env excludes CTC secrets. One job at a time confirmed, enforced by a partial unique index. |
 | D18 | SQLite migrations = numbered SQL files + `PRAGMA user_version`; times as Unix seconds. |
+
+Later decisions that changed this design (full text in the Decisions Log): D35 a job waiting to be retried
+blocks the queue; D36 the usage-limit probe is the waiting job itself; D37 restart recovery and timeouts;
+D38 the outbox (all task 08).

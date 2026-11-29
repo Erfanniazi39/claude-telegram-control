@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.request import BaseRequest
 
 from ctc.__main__ import setup_logging
@@ -28,6 +29,7 @@ class FakeRequest(BaseRequest):
     def __init__(self):
         self.sent: list[str] = []
         self.fail_sends = False
+        self.down = False  # Telegram unreachable: every request fails with a network error
         self.count = 0  # message ids stay unique when a test clears `sent`
 
     @property
@@ -41,6 +43,8 @@ class FakeRequest(BaseRequest):
         pass
 
     async def do_request(self, url, method, request_data=None, **kwargs):
+        if self.down:
+            raise NetworkError("network is unreachable")
         if url.endswith("/getMe"):
             result = {"id": 1, "is_bot": True, "first_name": "ctc", "username": "ctc_bot"}
         elif url.endswith("/sendMessage"):
@@ -57,11 +61,28 @@ class FakeRequest(BaseRequest):
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
 
+class FakeClock:
+    """The store's clock: time only moves when a test says so (no real sleeping)."""
+
+    def __init__(self, t: int = 1_796_100_000):  # before the fake CLI's resetsAt 1796112000
+        self.t = t
+
+    def __call__(self) -> int:
+        return self.t
+
+
 class Harness:
-    def __init__(self, app, bot, request, tmp_path):
+    def __init__(self, app, bot, request, tmp_path, clock=None):
         self.app, self.bot, self.request = app, bot, request
         self.tmp_path = tmp_path
+        self.clock = clock
         self.update_id = 0
+
+    async def advance(self, seconds: float) -> None:
+        """Move the fake clock, wake the worker and wait until it has nothing it could start."""
+        self.clock.t += seconds
+        self.bot.worker.wake()
+        await self.settle()
 
     async def say(
         self, text, *, user=OWNER, chat=None, chat_type="private", key="message", reply_to=None
@@ -86,9 +107,7 @@ class Harness:
 
     def _idle(self) -> bool:
         worker = self.bot.worker
-        return worker.current is None and (
-            worker.held is not None or self.bot.store.next_job() is None
-        )
+        return worker.current is None and worker.next_runnable() is None
 
     async def settle(self, timeout: float = 30):
         """Wait until the worker has nothing it could start (and has sent its messages)."""
@@ -142,6 +161,10 @@ def arg(argv: list[str], flag: str) -> str | None:
     return argv[argv.index(flag) + 1] if flag in argv else None
 
 
+async def no_sleep(_seconds):
+    pass
+
+
 @pytest.fixture
 async def make_harness(tmp_path, monkeypatch):
     for name in ("FAKE_CLAUDE_SCENARIO_FILE", "FAKE_CLAUDE_SCENARIO_MAP"):
@@ -167,7 +190,9 @@ async def make_harness(tmp_path, monkeypatch):
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
     wrapper.chmod(0o755)
 
-    async def make(*, start: bool = True, keep_hello: bool = False, **kwargs) -> Harness:
+    async def make(
+        *, start: bool = True, keep_hello: bool = False, clock=None, **kwargs
+    ) -> Harness:
         settings = Settings(
             _env_file=None,
             telegram_bot_token=TOKEN,
@@ -177,10 +202,13 @@ async def make_harness(tmp_path, monkeypatch):
             claude_bin=str(wrapper),
         )
         request = FakeRequest()
+        if clock is not None:
+            kwargs["store"] = Store(tmp_path / "data" / DB_FILE, clock=clock)
         app, bot = build_application(settings, Redactor(TOKEN, OWNER), request=request, **kwargs)
+        bot.notifier._sleep = no_sleep  # send retries while Telegram is down
         await app.initialize()
         bots.append(bot)
-        harness = Harness(app, bot, request, tmp_path)
+        harness = Harness(app, bot, request, tmp_path, clock)
         if start:
             await bot.start()
             if not keep_hello:
@@ -190,6 +218,7 @@ async def make_harness(tmp_path, monkeypatch):
     yield make
     for bot in bots:
         await bot.worker.stop(15)
+        await bot.notifier.stop()
         try:
             bot.store.close()
         except Exception:
@@ -423,7 +452,7 @@ async def test_run_end_to_end_with_fake_cli(make_harness):
     assert "next:" not in harness.sent[1] and "Chain" not in harness.sent[1]
     assert harness.statuses() == ["DONE"] and harness.chain_status() == "DONE"
     await harness.say("status")
-    assert harness.sent[-1] == "Idle.\nRecent:\ndemo · Task 03 — done"
+    assert harness.sent[-1] == "Idle.\nUsage: 5-hour 20%\nRecent:\ndemo · Task 03 — done"
     job = harness.bot.store.chain_jobs(1)[0]
     assert (job.commit_hash, job.tests, job.session_started) == ("abc1234", "3 passed, 0 failed", 1)
 
@@ -544,7 +573,8 @@ async def test_chain_of_three_all_done(make_harness):
     assert all("--session-id" in a for a in launches)
     await harness.say("status")
     assert harness.sent[-1] == (
-        "Idle.\nRecent:\ndemo · Task 03 — done\ndemo · Task 02 — done\ndemo · Task 01 — done"
+        "Idle.\nUsage: 5-hour 20%\nRecent:\n"
+        "demo · Task 03 — done\ndemo · Task 02 — done\ndemo · Task 01 — done"
     )
 
 
@@ -594,22 +624,337 @@ async def test_chain_pauses_on_blocked_and_failed(make_harness, monkeypatch, sce
     assert harness.sent[-1] == "Chain 1 is cancelled, not paused."
 
 
-async def test_usage_limit_fails_the_job_and_holds_the_queue(make_harness, monkeypatch):
-    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_limit")
-    harness = await make_harness()
+# --- retries and usage limits (task 08) ---------------------------------------------------------
+
+RESET = 1796112000  # resetsAt of the fake CLI's rejected rate-limit event
+
+
+def count(harness: Harness, prefix: str) -> int:
+    return sum(t.startswith(prefix) for t in harness.sent)
+
+
+def stub_run(*outcomes):
+    """A runner returning these outcome kinds in turn (then DONE), recording each spec."""
+    specs = []
+
+    async def run(spec, **kwargs):
+        specs.append(spec)
+        kind = outcomes[len(specs) - 1] if len(specs) <= len(outcomes) else "result"
+        if kind == "result":
+            result = TaskResult(status="DONE", summary="ok")
+            return RunOutcome(kind="result", result=result, reason="ok", session_id="s")
+        reason = "timeout after 90 min" if kind == "timeout" else "API Error: boom"
+        return RunOutcome(kind=kind, result=None, reason=reason, session_id=spec.session_id)
+
+    run.specs = specs
+    return run
+
+
+async def test_transient_error_retries_with_backoff_and_resumes_the_session(
+    make_harness, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "transient")
+    harness = await make_harness(clock=FakeClock())
+    start = harness.clock.t
     await harness.say("run demo 1-2")
     await harness.settle()
-    assert harness.statuses() == ["FAILED", "QUEUED"]
-    assert "⏸️ Queue held: usage limit, resets" in harness.sent[-1]
-    assert harness.bot.worker.held.startswith("usage limit")
+    assert harness.statuses() == ["RETRY_WAIT", "QUEUED"] and harness.chain_status() == "ACTIVE"
+    job = harness.bot.store.chain_jobs(1)[0]
+    assert (job.attempts, job.not_before) == (1, start + 120)
+    assert harness.sent[-1].startswith(
+        "⏳ demo · Task 01 — transient error: API Error: Connection refused (ECONNREFUSED)."
+        " Retrying at "
+    )
+    assert "(1/3)" in harness.sent[-1]
+    await harness.say("status")
+    assert "⏳ demo · Task 01 retries at" in harness.sent[-1]
+    await harness.say("queue")
+    assert "demo · Task 01 · Sonnet · medium (retry at" in harness.sent[-1]
+
+    await harness.advance(119)
+    assert len(harness.launches()) == 1  # not due yet
+    await harness.advance(1)  # second try fails too: silent, next wait is 10 min
+    assert len(harness.launches()) == 2
+    assert harness.bot.store.chain_jobs(1)[0].not_before == start + 120 + 600
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.advance(600)
+    assert harness.statuses() == ["DONE", "DONE"] and harness.chain_status() == "DONE"
+    launches = harness.launches()
+    assert "--session-id" in launches[0] and arg(launches[0], "-p") == "run task 01"
+    for retry in launches[1:3]:
+        assert arg(retry, "--resume") == job.session_id
+        assert "interrupted (transient error: API Error: Connection refused" in arg(retry, "-p")
+        assert "check git status" in arg(retry, "-p")
+    assert count(harness, "⏳") == 1  # one message per series of retries
+    assert count(harness, "▶️ demo · Task 01") == 1  # retries launch silently
+
+
+async def test_transient_errors_give_up_after_three_retries(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "overloaded")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    for delay in (120, 600, 1800):
+        assert harness.statuses() == ["RETRY_WAIT"]
+        await harness.advance(delay)
+    assert harness.statuses() == ["FAILED"] and len(harness.launches()) == 4
+    assert harness.sent[-1].startswith(
+        "⛔ demo · Task 01 failed — transient error, gave up after 3 retries: API Error: Overloaded"
+    )
+    assert "Send: continue 1 to re-run it." in harness.sent[-1]
+    assert count(harness, "⏳") == 1
+
+
+async def test_retry_without_a_started_session_reruns_the_task(make_harness):
+    run = stub_run("transient")
+    harness = await make_harness(clock=FakeClock(), run=run)
+    await harness.say("run demo 1")
+    await harness.settle()
+    await harness.advance(120)
+    assert harness.statuses() == ["DONE"]
+    first, retry = run.specs
+    assert not retry.resume and retry.prompt == "run task 01"
+
+
+async def test_a_killed_claude_is_retried(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "killed")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    assert harness.statuses() == ["RETRY_WAIT"]
+    assert "claude was killed (exit -9)" in harness.sent[-1]
+
+
+@pytest.mark.parametrize("scenario", ["max_turns", "unknown_model", "bad_flag", "invalid", "auth"])
+async def test_task_and_config_errors_are_not_retried(make_harness, monkeypatch, scenario):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", scenario)
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    await harness.advance(3600)
+    assert harness.statuses() == ["FAILED"] and len(harness.launches()) == 1
+    assert count(harness, "⏳") == 0 and harness.sent[-1].startswith("⛔")
+
+
+async def test_a_timeout_is_retried_once_then_fails(make_harness):
+    harness = await make_harness(clock=FakeClock(), run=stub_run("timeout", "timeout"))
+    await harness.say("run demo 1")
+    await harness.settle()
+    assert harness.statuses() == ["RETRY_WAIT"]
+    assert harness.sent[-1].startswith("⏳ demo · Task 01 — timeout: timeout after 90 min.")
+    await harness.advance(120)
+    assert harness.statuses() == ["FAILED"]
+    assert harness.sent[-1].startswith(
+        "⛔ demo · Task 01 failed — timeout after 90 min, again after a retry"
+    )
+
+
+async def test_a_retry_wait_holds_back_other_chains(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "transient")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    await harness.say("run demo 2")
+    assert harness.sent[-1].startswith(
+        "📥 Queued demo · Task 02 (chain 2) — after demo · Task 01, which retries at"
+    )
+    await harness.settle()
+    assert len(harness.launches()) == 1 and harness.statuses(2) == ["QUEUED"]
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.advance(120)
+    assert harness.statuses(1) == ["DONE"] and harness.statuses(2) == ["DONE"]
+
+
+async def test_cancel_while_waiting_to_retry(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "transient")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1-2")
+    await harness.settle()
+    await harness.say("cancel")
+    assert harness.sent[-1] == (
+        "⛔ demo · Task 01 cancelled (it was waiting to retry).\n"
+        "Chain 1 paused, 1 more waiting. Send: continue 1 · or clear"
+    )
+    assert harness.statuses() == ["CANCELLED", "QUEUED"] and harness.chain_status() == "PAUSED"
+    await harness.advance(3600)
+    assert len(harness.launches()) == 1
+
+
+async def test_usage_limit_pauses_the_whole_queue_until_the_reset(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_limit")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    job = harness.bot.store.chain_jobs(1)[0]
+    assert (job.status, job.not_before, job.attempts) == ("LIMIT_WAIT", RESET + 120, 0)
+    assert harness.sent[-1].startswith("⏸️ Usage limit — resuming at ")
+    assert "demo · Task 01 waits; nothing else starts until then." in harness.sent[-1]
+    assert harness.bot.worker.limit_pause["until"] == RESET + 120
     await harness.say("run demo 3")  # a new chain waits too
-    assert "queue held (usage limit" in harness.sent[-1]
+    assert harness.sent[-1].startswith(
+        "📥 Queued demo · Task 03 (chain 2) — usage limit, the queue resumes at"
+    )
+    await harness.say("status")
+    assert "⏸️ Usage limit — resuming at" in harness.sent[-1]
+    assert "⏸️ demo · Task 01 waits for the usage limit" in harness.sent[-1]
+    await harness.advance(RESET - harness.clock.t)  # the reset itself: still inside the margin
+    assert len(harness.launches()) == 1
+
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.advance(120)
+    assert harness.statuses(1) == ["DONE"] and harness.statuses(2) == ["DONE"]
+    resumed = harness.launches()[1]
+    assert arg(resumed, "--resume") == job.session_id
+    assert "interrupted (usage limit)" in arg(resumed, "-p")
+    assert arg(harness.launches()[2], "-p") == "run task 03"  # after the waiting job
+    assert count(harness, "⏸️ Usage limit") == 1
+
+
+async def test_usage_limit_with_unknown_reset_probes_every_30_minutes_quietly(
+    make_harness, monkeypatch
+):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_limit_unknown")
+    harness = await make_harness(clock=FakeClock())
+    start = harness.clock.t
+    await harness.say("run demo 1")
+    await harness.settle()
+    assert harness.bot.store.chain_jobs(1)[0].not_before == start + 1800
+    assert (
+        harness.sent[-1].startswith("⏸️ Usage limit — reset time unknown, checking at ")
+        and "every 30 min" in harness.sent[-1]
+    )
+    await harness.advance(1800)  # the probe = the job itself; still limited
+    assert len(harness.launches()) == 2
+    assert harness.bot.store.chain_jobs(1)[0].not_before == start + 3600
+    assert count(harness, "⏸️") == 1  # no message per probe
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    await harness.advance(1800)
+    assert harness.statuses() == ["DONE"]
+
+
+async def test_resume_lifts_the_usage_limit_pause(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_limit")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
     monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
     await harness.say("resume")
-    assert harness.sent[-1] == "🟢 Released — 2 jobs waiting."
+    assert harness.sent[-1] == "🟢 Usage-limit pause lifted — trying again now."
     await harness.settle()
-    assert harness.statuses(2) == ["DONE"]  # chain 1 stays paused at the failed job
-    assert harness.statuses(1) == ["FAILED", "QUEUED"]
+    assert harness.statuses() == ["DONE"]
+    await harness.say("resume")
+    assert harness.sent[-1] == "Not held."
+
+
+async def test_a_stored_rejected_window_stops_a_new_job_before_it_starts(make_harness):
+    harness = await make_harness(clock=FakeClock())
+    window = {"status": "rejected", "resetsAt": harness.clock.t + 600, "utilization": 1.0}
+    harness.bot.store.set_kv("rate_limit", {"five_hour": window})
+    await harness.say("run demo 1")
+    await harness.settle()
+    assert harness.launches() == []
+    assert harness.sent[-1].startswith("⏸️ Usage limit — resuming at ")
+    assert "nothing was started" in harness.sent[-1]
+    await harness.advance(720)
+    assert harness.statuses() == ["DONE"]
+
+
+async def test_usage_warning_is_sent_once_per_reset_period(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_warning")
+    harness = await make_harness()
+    await harness.say("run demo 1")
+    await harness.settle()
+    await harness.say("run demo 2")
+    await harness.settle()
+    await asyncio.sleep(0.05)  # the warning is sent from a background task
+    warnings = [t for t in harness.sent if t.startswith("⚠️ Usage")]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("⚠️ Usage: 7-day window at 80%, resets ")
+    await harness.say("status")
+    assert "Usage: 5-hour 20% · 7-day 80%" in harness.sent[-1]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "line", "wait"),
+    [
+        ("transient", "⏳ demo · Task 01 retries at", 120),
+        ("usage_limit", "⏸️ Usage limit — resuming at", RESET + 120 - FakeClock().t),
+    ],
+)
+async def test_waiting_jobs_survive_a_restart(make_harness, monkeypatch, scenario, line, wait):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", scenario)
+    clock = FakeClock()
+    first = await make_harness(clock=clock)
+    await first.say("run demo 1")
+    await first.settle()
+    await first.bot.shutdown()
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
+    second = await make_harness(clock=clock, keep_hello=True)
+    assert line in second.sent[0]
+    await second.settle()
+    assert len(second.launches()) == 1
+    await second.advance(wait)
+    assert second.statuses() == ["DONE"]
+
+
+# --- Telegram unreachable (task 08) -------------------------------------------------------------
+
+
+async def test_messages_wait_in_the_outbox_while_telegram_is_down(make_harness):
+    harness = await make_harness(clock=FakeClock())
+    harness.request.down = True
+    await harness.say("run demo 1-2")
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "DONE"]  # the work goes on
+    assert harness.sent == [] and harness.bot.notifier.pending == 5
+    harness.request.down = False
+    harness.clock.t += 300
+    await harness.say("ping")  # an update arrived: Telegram is back, the outbox goes first
+    bodies = [t.split(": ", 1)[1] for t in harness.sent[:5]]
+    heads = ["📥 Chain 1", "▶️ demo · Task 01", "✅ demo · Task 01", "▶️ demo · Task 02", "✅ demo"]
+    assert [b.startswith(h) for b, h in zip(bodies, heads, strict=True)] == [True] * 5
+    assert all(t.startswith("🕓 from ") for t in harness.sent[:5])
+    assert harness.sent[5] == "pong 🟢" and harness.bot.notifier.pending == 0
+
+
+async def test_the_outbox_survives_a_restart_and_a_late_question_can_be_answered(
+    make_harness, monkeypatch
+):
+    scenarios(monkeypatch, {"task 01": "review"})
+    first = await make_harness()
+    first.request.down = True
+    await first.say("run demo 1")
+    await first.settle()
+    assert first.statuses() == ["REVIEW"] and first.bot.notifier.pending == 2
+    await first.bot.shutdown()
+
+    scenarios(monkeypatch, {})
+    second = await make_harness(keep_hello=True)
+    assert second.sent == []  # the hello waits behind the old messages; no second ❓
+    assert await second.bot.notifier.flush()
+    assert [t.splitlines()[0][:22] for t in second.sent] == [
+        "▶️ demo · Task 01 · So",
+        "❓ demo · Task 01 needs",
+        "🟢 CTC online",
+    ]
+    await second.say("all: ok", reply_to=second.message_id(1))
+    await second.settle()
+    assert second.statuses() == ["DONE"]
+    assert "→ ok" in arg(second.launches()[-1], "-p")
+
+
+async def test_the_flusher_retries_in_the_background(make_harness):
+    harness = await make_harness()
+    harness.bot.notifier._retry_s = 0.05
+    harness.request.down = True
+    await harness.say("ping")
+    assert harness.bot.notifier.pending == 1
+    harness.request.down = False
+    for _ in range(200):
+        if harness.sent:
+            break
+        await asyncio.sleep(0.01)
+    assert harness.sent == ["pong 🟢"]
 
 
 # --- stop, resume, cancel, clear ----------------------------------------------------------------
@@ -746,10 +1091,10 @@ def scenarios(monkeypatch, mapping: dict[str, str]) -> None:
     monkeypatch.setenv("FAKE_CLAUDE_SCENARIO_MAP", json.dumps(mapping))
 
 
-async def to_review(make_harness, monkeypatch) -> Harness:
+async def to_review(make_harness, monkeypatch, **kwargs) -> Harness:
     """A chain of three whose task 02 ends REVIEW with two questions."""
     scenarios(monkeypatch, {"task 02": "review"})
-    harness = await make_harness()
+    harness = await make_harness(**kwargs)
     await harness.say("run demo 1-3")
     await harness.settle()
     scenarios(monkeypatch, {})
@@ -841,15 +1186,13 @@ async def test_lost_session_starts_fresh_with_the_answers_and_says_so(make_harne
 
 
 async def test_answers_survive_a_usage_limit_and_continue(make_harness, monkeypatch):
-    harness = await to_review(make_harness, monkeypatch)
+    harness = await to_review(make_harness, monkeypatch, clock=FakeClock())
     scenarios(monkeypatch, {"task 02": "usage_limit"})
     await harness.say("answer demo 2: all: use 8080")
     await harness.settle()
-    assert harness.statuses()[1] == "FAILED"
+    assert harness.statuses()[1] == "LIMIT_WAIT"
     scenarios(monkeypatch, {})
-    await harness.say("resume")
-    await harness.say("continue 1")
-    await harness.settle()
+    await harness.advance(1796112120 - harness.clock.t)
     assert harness.statuses() == ["DONE"] * 3
     assert "→ use 8080" in arg(harness.launches()[3], "-p")
 
@@ -938,15 +1281,13 @@ async def test_skip_of_the_last_blocked_task_finishes_the_chain(make_harness, mo
 # --- restart recovery ---------------------------------------------------------------------------
 
 
-async def test_restart_reports_an_interrupted_job_and_continue_resumes_it(
-    make_harness, monkeypatch
-):
+async def test_restart_resumes_an_interrupted_job_automatically(make_harness, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "hang")
     first = await make_harness()
     await first.say("run demo 1-2")
     job = await first.running(pid=True)
     await asyncio.wait_for(first.bot.shutdown(), 30)
-    assert "shutting down" in first.sent[-1]
+    assert "It resumes automatically after the restart." in first.sent[-1]
     with pytest.raises(ProcessLookupError):
         os.killpg(job.pid, 0)
     # A crash leaves the same state as this shutdown: the job is still RUNNING in the database.
@@ -957,21 +1298,73 @@ async def test_restart_reports_an_interrupted_job_and_continue_resumes_it(
     monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
     second = await make_harness(keep_hello=True)
     assert second.sent[0] == (
-        "🟢 CTC online — 1 interrupted job, 1 queued\n"
-        "⚠️ demo · Task 01 was interrupted by the restart. Send: continue 1 · or clear"
+        "🟢 CTC online — 1 interrupted job recovered, 1 queued\n"
+        "🔁 demo · Task 01 was interrupted by the restart and resumes now."
     )
     await second.settle()
-    assert second.statuses() == ["INTERRUPTED", "QUEUED"] and second.chain_status() == "PAUSED"
-    assert len(second.launches()) == 1  # not rerun automatically
-    await second.say("status")
-    assert "Paused: chain 1 at demo · Task 01 (interrupted), 1 waiting" in second.sent[-1]
-
-    await second.say("continue 1")
-    await second.settle()
-    assert second.statuses() == ["DONE", "DONE"]
+    assert second.statuses() == ["DONE", "DONE"] and second.chain_status() == "DONE"
     resumed = second.launches()[1]
     assert arg(resumed, "--resume") == job.session_id
     assert "was interrupted (bot restarted)" in arg(resumed, "-p")
+    starts = [t for t in second.sent if t.startswith("▶️")]
+    assert starts == ["▶️ demo · Task 02 · Opus · high · chain 1 (2/2)"]  # no ▶️ for the resume
+
+
+def running_in_db(tmp_path, *, started=True, restarts=0):
+    """A job left RUNNING by a crash, written straight into the database."""
+    store = Store(tmp_path / "data" / DB_FILE)
+    _, (job,) = store.add_chain("demo", "run demo 1", [NewJob(1, "First", "sonnet", "medium")])
+    store.start_job(job.id)
+    if started:
+        store.mark_session_started(job.id)
+    store.conn.execute("UPDATE jobs SET restarts = ? WHERE id = ?", (restarts, job.id))
+    store.close()
+    return job
+
+
+async def test_restart_with_a_dirty_tree_asks_to_finish_or_clean_up(make_harness, tmp_path):
+    project = tmp_path / "proj"
+    (project / ".git").rmdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    (project / "half_done.py").write_text("x = 1\n")
+    job = running_in_db(tmp_path)
+    harness = await make_harness(keep_hello=True)
+    assert harness.sent[0] == (
+        "🟢 CTC online — 1 interrupted job recovered\n"
+        "🔁 demo · Task 01 was interrupted by the restart and resumes now. Its project has"
+        " uncommitted changes, so it will check git status and finish or clean up."
+    )
+    await harness.settle()
+    (launch,) = harness.launches()
+    assert arg(launch, "--resume") == job.session_id
+    assert "uncommitted changes" in arg(launch, "-p") and "clean up" in arg(launch, "-p")
+    assert harness.statuses() == ["DONE"]
+
+
+async def test_three_restarts_in_a_row_stop_the_job(make_harness, tmp_path):
+    running_in_db(tmp_path, restarts=2)
+    harness = await make_harness(keep_hello=True)
+    assert harness.sent[0] == (
+        "🟢 CTC online — 1 interrupted job recovered\n"
+        "⛔ demo · Task 01 was interrupted by 3 restarts in a row, so it stopped."
+        " Send: continue 1 · or skip demo 1"
+    )
+    await harness.settle()
+    assert harness.statuses() == ["FAILED"] and harness.launches() == []
+
+
+async def test_restart_while_held_resumes_after_resume(make_harness, tmp_path):
+    first = await make_harness()
+    await first.say("stop")
+    await first.bot.shutdown()
+    running_in_db(tmp_path)
+    second = await make_harness(keep_hello=True)
+    assert "resumes when the queue runs again" in second.sent[0]
+    await second.settle()
+    assert second.launches() == []
+    await second.say("resume")
+    await second.settle()
+    assert second.statuses() == ["DONE"]
 
 
 async def test_restart_kills_a_leftover_claude_process(make_harness, tmp_path, monkeypatch):
@@ -987,11 +1380,13 @@ async def test_restart_kills_a_leftover_claude_process(make_harness, tmp_path, m
     store.start_job(job.id)
     store.set_pid(job.id, leftover.pid)
     store.close()
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "done")
     try:
         harness = await make_harness(keep_hello=True)
         assert leftover.wait(timeout=10) is not None
-        assert harness.statuses() == ["INTERRUPTED"]
-        assert harness.sent[0].startswith("🟢 CTC online — 1 interrupted job, 0 queued")
+        assert harness.sent[0].startswith("🟢 CTC online — 1 interrupted job recovered\n🔁")
+        await harness.settle()
+        assert harness.statuses() == ["DONE"]
     finally:
         if leftover.poll() is None:
             leftover.kill()

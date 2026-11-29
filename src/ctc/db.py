@@ -22,6 +22,8 @@ TERMINAL = ("DONE", "CANCELLED")
 # Owner-waiting states: the job's chain is PAUSED until `continue` (or 07's answer / skip).
 PAUSING = ("REVIEW", "BLOCKED", "FAILED", "INTERRUPTED")
 WAITING = ("QUEUED", "RETRY_WAIT", "LIMIT_WAIT")  # not started yet, or waiting for a timer
+TIMERS = ("RETRY_WAIT", "LIMIT_WAIT")  # started, waiting to be launched again (task 08)
+OUTBOX_MAX = 500  # queued messages kept while Telegram is unreachable; the oldest go first
 
 Clock = Callable[[], float]
 
@@ -68,10 +70,21 @@ class Job:
     finished_at: int | None
     updated_at: int
     review_round: int
+    timeouts: int
+    restarts: int
 
     @property
     def task(self) -> int:
         return int(self.task_no)
+
+
+@dataclass
+class OutboxEntry:
+    id: int
+    created_at: int
+    text: str
+    job_id: int | None
+    round: int | None
 
 
 @dataclass(frozen=True)
@@ -173,6 +186,11 @@ class Store:
             (self.now(), job_id, chain_id, kind, json.dumps(data) if data else None),
         )
 
+    def log_event(self, kind: str, *, job_id: int | None = None, **data) -> None:
+        """Append to the audit log in its own transaction."""
+        with self.tx():
+            self._event(kind, job_id=job_id, **data)
+
     def get_kv(self, key: str):
         row = self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -262,14 +280,21 @@ class Store:
 
     # --- picking the next job (§3) --------------------------------------------------------------
 
-    def next_job(self) -> Job | None:
-        due = self.conn.execute(
+    def timer_jobs(self) -> list[Job]:
+        """Jobs waiting for a retry or the usage limit, earliest first."""
+        rows = self.conn.execute(
             "SELECT * FROM jobs WHERE status IN ('RETRY_WAIT', 'LIMIT_WAIT')"
-            " AND not_before <= ? ORDER BY not_before, id LIMIT 1",
-            (self.now(),),
-        ).fetchone()
-        if due is not None:
-            return _row(Job, due)
+            " ORDER BY not_before, id"
+        ).fetchall()
+        return [_row(Job, r) for r in rows]
+
+    def next_job(self) -> Job | None:
+        """The job to launch next, or None. A job waiting for a retry or the usage limit was
+        already started (its working tree may be half-done), so nothing else starts before it."""
+        timers = self.timer_jobs()
+        if timers:
+            first = timers[0]
+            return first if (first.not_before or 0) <= self.now() else None
         row = self.conn.execute(
             "SELECT j.* FROM jobs j JOIN chains c ON c.id = j.chain_id"
             " WHERE j.status = 'QUEUED' AND c.status = 'ACTIVE'"
@@ -349,7 +374,7 @@ class Store:
                 " duration_ms = COALESCE(duration_ms, 0) + COALESCE(?, 0),"
                 " cost_usd = COALESCE(cost_usd, 0) + COALESCE(?, 0),"
                 " session_started = MAX(session_started, ?), pid = NULL, next_prompt = NULL,"
-                " finished_at = ?, updated_at = ?"
+                " not_before = NULL, restarts = 0, finished_at = ?, updated_at = ?"
                 " WHERE id = ?",
                 (
                     finish.status,
@@ -382,6 +407,115 @@ class Store:
                 or (finish.status == "CANCELLED" and finish.cancel_reason == "cancelled"),
             )
         return self.job(job_id), self.chain(job.chain_id)
+
+    def wait_job(
+        self,
+        job_id: int,
+        status: str,
+        not_before: int,
+        *,
+        reason: str,
+        next_prompt: str,
+        finish: Finish | None = None,
+        attempt: bool = False,
+        timeout: bool = False,
+    ) -> Job:
+        """RUNNING → RETRY_WAIT / LIMIT_WAIT (task 08). The chain stays ACTIVE. `finish` carries
+        the launch's counters (turns, duration, cost, session started); `attempt` counts a retry,
+        `timeout` a timeout retry. Pending answers stay pending."""
+        if status not in TIMERS:
+            raise ValueError(status)
+        f = finish or Finish(status=status)
+        now = self.now()
+        with self.tx():
+            cur = self.conn.execute(
+                "UPDATE jobs SET status = ?, not_before = ?, reason = ?, next_prompt = ?,"
+                " attempts = attempts + ?, timeouts = timeouts + ?, restarts = 0,"
+                " num_turns = COALESCE(?, num_turns),"
+                " duration_ms = COALESCE(duration_ms, 0) + COALESCE(?, 0),"
+                " cost_usd = COALESCE(cost_usd, 0) + COALESCE(?, 0),"
+                " session_started = MAX(session_started, ?), pid = NULL, updated_at = ?"
+                " WHERE id = ? AND status = 'RUNNING'",
+                (
+                    status,
+                    not_before,
+                    reason,
+                    next_prompt,
+                    int(attempt),
+                    int(timeout),
+                    f.num_turns,
+                    f.duration_ms,
+                    f.cost_usd,
+                    int(f.session_started),
+                    now,
+                    job_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(f"job {job_id} is not running")
+            self._event(
+                "state_change", job_id=job_id, to=status, reason=reason, not_before=not_before
+            )
+        return self.job(job_id)
+
+    def running_jobs(self) -> list[Job]:
+        rows = self.conn.execute("SELECT * FROM jobs WHERE status = 'RUNNING'").fetchall()
+        return [_row(Job, r) for r in rows]
+
+    def recover_job(self, job_id: int, next_prompt: str, max_restarts: int) -> Job:
+        """Startup: a job left RUNNING by a crash or restart → RETRY_WAIT, due now, resumed with
+        `next_prompt`. After `max_restarts` restarts in a row it → FAILED (chain paused) instead,
+        so a job that keeps killing the bot can't loop forever. Not counted as a retry."""
+        now = self.now()
+        with self.tx():
+            job = self.job(job_id)
+            if job is None or job.status != "RUNNING":
+                raise ValueError("not running")
+            restarts = job.restarts + 1
+            if restarts >= max_restarts:
+                reason = f"interrupted by {restarts} restarts in a row"
+                self.conn.execute(
+                    "UPDATE jobs SET status = 'FAILED', reason = ?, restarts = ?, pid = NULL,"
+                    " next_prompt = NULL, not_before = NULL, finished_at = ?, updated_at = ?"
+                    " WHERE id = ?",
+                    (reason, restarts, now, now, job_id),
+                )
+                self._event("state_change", job_id=job_id, to="FAILED", reason=reason)
+                self._settle_chain(job.chain_id, pause=True)
+            else:
+                self.conn.execute(
+                    "UPDATE jobs SET status = 'RETRY_WAIT', reason = 'bot restarted',"
+                    " restarts = ?, pid = NULL, next_prompt = ?, not_before = ?, updated_at = ?"
+                    " WHERE id = ?",
+                    (restarts, next_prompt, now, now, job_id),
+                )
+                self._event("state_change", job_id=job_id, to="RETRY_WAIT", reason="bot restarted")
+        return self.job(job_id)
+
+    def cancel_waiting(self, job_id: int) -> tuple[Job, Chain]:
+        """`cancel` while nothing runs: a job waiting for a retry or the limit → CANCELLED."""
+        now = self.now()
+        with self.tx():
+            job = self.job(job_id)
+            if job is None or job.status not in TIMERS:
+                raise ValueError("not waiting")
+            self.conn.execute(
+                "UPDATE jobs SET status = 'CANCELLED', cancel_reason = 'cancelled',"
+                " reason = 'cancelled', next_prompt = NULL, not_before = NULL,"
+                " finished_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, job_id),
+            )
+            self._event("state_change", job_id=job_id, to="CANCELLED", by="cancel")
+            self._settle_chain(job.chain_id, pause=True)
+        return self.job(job_id), self.chain(job.chain_id)
+
+    def limit_waits_due_now(self) -> int:
+        """`resume` during a usage-limit pause: try the waiting job now."""
+        with self.tx():
+            return self.conn.execute(
+                "UPDATE jobs SET not_before = ?, updated_at = ? WHERE status = 'LIMIT_WAIT'",
+                (self.now(), self.now()),
+            ).rowcount
 
     def _settle_chain(self, chain_id: int, *, pause: bool) -> None:
         """Inside a transaction: an ACTIVE chain becomes DONE when nothing is left, else PAUSED
@@ -433,8 +567,9 @@ class Store:
             stopped = [j for j in self.chain_jobs(chain_id) if j.status in PAUSING]
             for job in stopped:
                 self.conn.execute(
-                    "UPDATE jobs SET status = 'QUEUED', attempts = 0, reason = NULL,"
-                    " next_prompt = ?, finished_at = NULL, updated_at = ? WHERE id = ?",
+                    "UPDATE jobs SET status = 'QUEUED', attempts = 0, timeouts = 0,"
+                    " reason = NULL, next_prompt = ?, finished_at = NULL, updated_at = ?"
+                    " WHERE id = ?",
                     (prompt_for(job), now, job.id),
                 )
                 self._event("state_change", job_id=job.id, to="QUEUED", by="continue")
@@ -506,8 +641,9 @@ class Store:
             if not complete(self.pending_answers(job_id)):
                 return False
             self.conn.execute(
-                "UPDATE jobs SET status = 'QUEUED', attempts = 0, reason = NULL,"
-                " next_prompt = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+                "UPDATE jobs SET status = 'QUEUED', attempts = 0, timeouts = 0,"
+                " reason = NULL, next_prompt = NULL, finished_at = NULL, updated_at = ?"
+                " WHERE id = ?",
                 (now, job_id),
             )
             self.conn.execute(
@@ -562,26 +698,54 @@ class Store:
         return (self.job(row["job_id"]), row["round"]) if row else None
 
     def questions_sent(self, job: Job) -> bool:
+        """True if this round's ❓ arrived, or waits in the outbox to be sent."""
         row = self.conn.execute(
-            "SELECT 1 FROM tg_messages WHERE job_id = ? AND round = ?", (job.id, job.review_round)
+            "SELECT 1 FROM tg_messages WHERE job_id = ? AND round = ?"
+            " UNION ALL SELECT 1 FROM outbox WHERE job_id = ? AND round = ?",
+            (job.id, job.review_round, job.id, job.review_round),
         ).fetchone()
         return row is not None
 
-    def recover_interrupted(self) -> list[Job]:
-        """Startup: a job left RUNNING by a crash → INTERRUPTED, its chain → PAUSED.
+    # --- outbox: messages queued while Telegram is unreachable (task 08) -------------------------
 
-        Not rerun automatically (task 08 adds that). The returned jobs still carry their pid.
-        """
+    def outbox_add(
+        self, texts: list[str], job_id: int | None = None, round_: int | None = None
+    ) -> None:
         now = self.now()
         with self.tx():
-            rows = self.conn.execute("SELECT * FROM jobs WHERE status = 'RUNNING'").fetchall()
-            jobs = [_row(Job, r) for r in rows]
-            for job in jobs:
+            self.conn.executemany(
+                "INSERT INTO outbox (created_at, text, job_id, round) VALUES (?, ?, ?, ?)",
+                [(now, text, job_id, round_) for text in texts],
+            )
+            dropped = self.conn.execute(
+                "DELETE FROM outbox WHERE id NOT IN"
+                " (SELECT id FROM outbox ORDER BY id DESC LIMIT ?)",
+                (OUTBOX_MAX,),
+            ).rowcount
+            if dropped:
+                self._event("outbox_dropped", count=dropped)
+
+    def outbox_size(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+
+    def outbox_entries(self, limit: int = 20) -> list[OutboxEntry]:
+        rows = self.conn.execute("SELECT * FROM outbox ORDER BY id LIMIT ?", (limit,)).fetchall()
+        return [_row(OutboxEntry, r) for r in rows]
+
+    def outbox_delivered(self, entry_id: int, message_id: int) -> None:
+        """Remove a sent entry; a ❓ chunk is mapped to its job so a reply answers it."""
+        with self.tx():
+            row = self.conn.execute(
+                "SELECT job_id, round FROM outbox WHERE id = ?", (entry_id,)
+            ).fetchone()
+            self.conn.execute("DELETE FROM outbox WHERE id = ?", (entry_id,))
+            if row is not None and row["job_id"] is not None:
                 self.conn.execute(
-                    "UPDATE jobs SET status = 'INTERRUPTED', reason = 'bot restarted',"
-                    " pid = NULL, finished_at = ?, updated_at = ? WHERE id = ?",
-                    (now, now, job.id),
+                    "INSERT OR REPLACE INTO tg_messages"
+                    " (message_id, job_id, kind, created_at, round) VALUES (?, ?, 'review', ?, ?)",
+                    (message_id, row["job_id"], self.now(), row["round"] or 0),
                 )
-                self._event("state_change", job_id=job.id, to="INTERRUPTED", reason="bot restarted")
-                self._settle_chain(job.chain_id, pause=True)
-        return jobs
+
+    def outbox_drop(self, entry_id: int) -> None:
+        with self.tx():
+            self.conn.execute("DELETE FROM outbox WHERE id = ?", (entry_id,))

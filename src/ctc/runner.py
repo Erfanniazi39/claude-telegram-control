@@ -110,7 +110,7 @@ class RunOutcome:
     result: TaskResult | None
     reason: str  # short, redacted, for Telegram
     session_id: str
-    reset_at: int | None = None  # unix seconds, for usage_limit
+    reset_at: int | None = None  # unix seconds, for usage_limit (None = unknown)
     permission_denials: list[dict] = field(default_factory=list)
     exit_code: int | None = None
     num_turns: int | None = None
@@ -403,7 +403,6 @@ _RESET_TEXT = re.compile(
     r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_]+/[A-Za-z_/]+)\))?",
     re.I,
 )
-LIMIT_FALLBACK_S = 30 * 60
 
 
 def parse_reset_text(text: str, now: datetime | None = None) -> int | None:
@@ -434,7 +433,9 @@ def parse_reset_text(text: str, now: datetime | None = None) -> int | None:
     return int(when.timestamp())
 
 
-def _reset_time(rate_limits: list[dict], text: str, now_s: float) -> int:
+def _reset_time(rate_limits: list[dict], text: str, now_s: float) -> int | None:
+    """Reset time of a usage limit: the rejected window's `resetsAt`, else a time parsed from the
+    text, else None (unknown: the worker probes, task 08)."""
     for info in reversed(rate_limits):
         if info.get("status") == "rejected" and isinstance(info.get("resetsAt"), int | float):
             return int(info["resetsAt"])
@@ -445,8 +446,7 @@ def _reset_time(rate_limits: list[dict], text: str, now_s: float) -> int:
                 and isinstance(window.get("resetsAt"), int | float)
             ):
                 return int(window["resetsAt"])
-    parsed = parse_reset_text(text, datetime.fromtimestamp(now_s).astimezone())
-    return parsed if parsed is not None else int(now_s + LIMIT_FALLBACK_S)
+    return parse_reset_text(text, datetime.fromtimestamp(now_s).astimezone())
 
 
 def _limit_rejected(rate_limits: list[dict]) -> bool:
@@ -528,9 +528,12 @@ def classify(raw: _Raw, spec: RunSpec, now_s: float | None = None) -> RunOutcome
     status = res.get("api_error_status") if res is not None else None
     stderr = raw.stderr
 
-    # 3. usage limit (a rejected window only counts if the run didn't finish cleanly)
-    if (_limit_rejected(raw.rate_limits) and is_error is not False) or (
-        is_error and status == 429 and _LIMIT_TEXT.search(text)
+    # 3. usage limit (a rejected window only counts if the run didn't finish cleanly).
+    # Verified 2026-11-29: `api_error: "usage_limit_reached"` with status 429.
+    if (
+        (_limit_rejected(raw.rate_limits) and is_error is not False)
+        or (is_error and res.get("api_error") == "usage_limit_reached")
+        or (is_error and status == 429 and _LIMIT_TEXT.search(text))
     ):
         reset = _reset_time(raw.rate_limits, text + "\n" + stderr, now_s)
         return done("usage_limit", _first_line(text) or "usage limit", reset_at=reset)

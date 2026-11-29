@@ -17,7 +17,7 @@ Outputs are trimmed. `…` marks removed parts. Session ids are examples.
 | `--append-system-prompt` | Works with `-p`. Recorded once per session and reused on resume (`--system-prompt-snapshot on` is the default). |
 | Not-allowed tool | Denied automatically. Run continues, ends `is_error: false`; the call is listed in `permission_denials`. MCP tools are denied too unless allowlisted. |
 | Network error | ~3 min of built-in retries, then exit 1, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status: null`. |
-| Usage limit | Not triggered. `stream-json` emits `rate_limit_event` with status and reset time for the 5-hour and 7-day windows. Error text is **[unverified]**. |
+| Usage limit | **Verified 2026-11-29 (task 08):** a `rejected` `rate_limit_event` with `resetsAt`, then exit 1, `is_error: true`, `api_error_status: 429`, `api_error: "usage_limit_reached"`, text `You've hit your 5-hour limit · resets 3:10pm (Asia/Tehran)`, 0 tokens, $0. See §6. |
 | Structured output | `--json-schema` works; adds a top-level `structured_output` field. Worked 4/4, incl. with `--resume` and after a permission denial. |
 | Max turns / timeout | `--max-turns N` exists (hidden from `--help`). `--max-budget-usd` exists. **No wall-clock timeout flag**: CTC must enforce it. |
 | stdin | Without a stdin pipe, a backgrounded run waits 3 s and warns. Always pass `stdin=DEVNULL` (`< /dev/null`). |
@@ -209,8 +209,10 @@ its prompt.
 
 ## 6. Error shapes
 
-**Network failure.** `HTTPS_PROXY=http://127.0.0.1:9` was **ignored** (the call succeeded). A dead API
-endpoint works as a simulation:
+**Network failure.** `HTTPS_PROXY=http://127.0.0.1:9` seemed **ignored** (the call succeeded). Most likely
+the lowercase `https_proxy`, still pointing at the working proxy, won: in task 08 `claude` used the proxy
+once *all* proxy variables (both cases) pointed at a local relay, and cutting the relay cut its network.
+A dead API endpoint also works as a simulation:
 
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:9 claude -p "say hi" --model haiku --output-format json < /dev/null
@@ -245,11 +247,23 @@ stderr. **Killed by signal:** exit 143 (SIGTERM), stdout empty.
   `status: allowed | allowed_warning | rejected` and
   `rateLimitType: five_hour | seven_day | seven_day_opus | seven_day_sonnet | seven_day_overage_included | overage`.
   It is built from the HTTP headers `anthropic-ratelimit-unified-status`, `-reset`, `-representative-claim`.
-- **[unverified]** On a hit we expect `rate_limit_info.status: "rejected"` (with `resetsAt`), then a
-  `result` with `is_error: true`, `terminal_reason: "api_error"`, `api_error_status: 429`, and a
-  `result` text containing one of the strings found in the binary: *"You've hit your session limit"*,
-  *"You've hit your …"*, *"Usage limit reached"*, often with *"· resets &lt;time&gt;"*. The CLI's own
-  error matcher includes the pattern `usage limit reached`.
+- **Verified on a real hit** (2026-11-29, task 08, haiku run on a Pro account whose 5-hour window was
+  used up): the stream had `rate_limit_info` `{"status": "rejected", "rateLimitType": "five_hour",
+  "resetsAt": 1795952400, "utilization": 1}` (the 7-day window said `allowed_warning`, 0.87), then 2 s
+  after start the last line was:
+
+  ```json
+  {"type": "result", "subtype": "success", "is_error": true, "num_turns": 1,
+   "terminal_reason": "api_error", "api_error_status": 429, "api_error_type": "rate_limit_error",
+   "api_error": "usage_limit_reached", "api_error_origin": "first_party",
+   "result": "You've hit your 5-hour limit · resets 3:10pm (Asia/Tehran)",
+   "total_cost_usd": 0, "usage": {"input_tokens": 0, "output_tokens": 0,
+   "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, …}, "duration_ms": 1222, …}
+  ```
+
+  Exit 1. A rejected request uses **no tokens**, so relaunching the waiting job to probe the limit costs
+  no usage (architecture §7.1, D36). The text's `resets 3:10pm (Asia/Tehran)` matches `resetsAt`. Other
+  strings in the binary (*"You've hit your session limit"*, *"Usage limit reached"*) stay matched too.
 
 ## 7. Structured output (`--json-schema`)
 

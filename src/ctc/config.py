@@ -9,6 +9,8 @@ from pathlib import Path
 from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ctc.retry import DEFAULT_BACKOFF_MINUTES, parse_minutes
+
 DEFAULT_ENV_FILE = "~/.config/ctc/.env"
 
 
@@ -26,11 +28,21 @@ class Settings(BaseSettings):
         default=Path("~/.config/ctc/projects.yaml"), validate_default=True
     )
     claude_bin: str = "claude"
+    # Task 08: minutes to wait before each transient retry; the count is the number of retries.
+    ctc_retry_backoff_minutes: str = DEFAULT_BACKOFF_MINUTES
+    # Usage limit with an unknown reset time: try the waiting job again this often.
+    ctc_limit_probe_minutes: float = Field(default=30, ge=1, le=24 * 60)
 
     @field_validator("ctc_data_dir", "ctc_projects_file")
     @classmethod
     def _expand_user(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @field_validator("ctc_retry_backoff_minutes")
+    @classmethod
+    def _backoff(cls, value: str) -> str:
+        parse_minutes(value)  # ValueError → reported as invalid
+        return value
 
 
 def env_file_path() -> Path:

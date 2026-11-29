@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import httpx
 from telegram import Update
-from telegram.error import TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -29,7 +29,7 @@ from telegram.request import BaseRequest, HTTPXRequest
 from ctc.answers import parse_answers, question_message, questions_of, unanswered
 from ctc.config import Settings
 from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
-from ctc.notifier import Notifier, Redactor, format_duration, task_label
+from ctc.notifier import Notifier, Redactor, format_clock, format_duration, task_label
 from ctc.registry import (
     Project,
     ProjectsError,
@@ -39,8 +39,17 @@ from ctc.registry import (
     load_projects,
     load_tasks,
 )
+from ctc.retry import RetryPolicy
 from ctc.runner import run_task
-from ctc.worker import RunFunction, Worker, continue_prompt, job_label, model_effort
+from ctc.worker import (
+    RATE_KEY,
+    WINDOW_NAMES,
+    RunFunction,
+    Worker,
+    continue_prompt,
+    job_label,
+    model_effort,
+)
 
 log = logging.getLogger("ctc.bot")
 
@@ -56,8 +65,8 @@ run <project> <N> — run task N of a project
 run <project> N-M · run <project> N,M,K — a chain; it pauses on review, blocked or failed
 next <project> — run the next unfinished task
 queue — waiting jobs · clear — remove them
-stop — finish the current job, then hold · resume — release the hold
-cancel — kill the current job now
+stop — finish the current job, then hold · resume — release the hold, or end a usage-limit wait
+cancel — kill the current job now, or drop one waiting to retry
 continue <chain> — resume a paused chain
 questions — tasks waiting for your answers
 answer <project> <N>: <text> — or reply to the ❓ message
@@ -187,7 +196,12 @@ class CtcBot:
         self.notifier = notifier
         self.store = store
         self.worker = Worker(
-            store, notifier, self.resolve_project, run=run, claude_bin=settings.claude_bin
+            store,
+            notifier,
+            self.resolve_project,
+            run=run,
+            claude_bin=settings.claude_bin,
+            policy=RetryPolicy.from_settings(settings),
         )
         self._ignored = 0
         self._ignored_logged_at: float | None = None
@@ -202,40 +216,64 @@ class CtcBot:
     # --- lifecycle ------------------------------------------------------------------------------
 
     async def start(self, app: Application | None = None) -> None:
-        """post_init: recover from a crash, say hello, start the worker."""
-        interrupted = await self.worker.recover()
-        waiting = len(self.store.waiting_jobs())
-        text = "🟢 CTC online"
-        if interrupted or waiting:
-            text += f" — {_plural(len(interrupted), 'interrupted job')}, {waiting} queued"
-        for job in interrupted:
-            text += (
-                f"\n⚠️ {job_label(job)} was interrupted by the restart."
-                f" Send: continue {job.chain_id} · or clear"
-            )
+        """post_init: recover from a crash, say hello, start the outbox and the worker."""
+        recovered = await self.worker.recover()
+        queued = sum(j.status == "QUEUED" for j in self.store.waiting_jobs())
+        parts = []
+        if recovered:
+            parts.append(f"{_plural(len(recovered), 'interrupted job')} recovered")
+        if queued:
+            parts.append(f"{queued} queued")
+        text = "🟢 CTC online" + (f" — {', '.join(parts)}" if parts else "")
+        later = self.worker.held or self.worker.limit_pause
+        for item in recovered:
+            job = item.job
+            if job.status == "FAILED":
+                text += (
+                    f"\n⛔ {job_label(job)} was {job.reason}, so it stopped."
+                    f" Send: continue {job.chain_id} · or skip {job.project} {job.task}"
+                )
+                continue
+            when = "when the queue runs again" if later else "now"
+            text += f"\n🔁 {job_label(job)} was interrupted by the restart and resumes {when}."
+            if item.dirty:
+                text += (
+                    " Its project has uncommitted changes, so it will check git status and"
+                    " finish or clean up."
+                )
+        recovered_ids = {item.job.id for item in recovered}
+        now = self.store.now()
+        for job in self.store.timer_jobs():
+            if job.status == "RETRY_WAIT" and job.id not in recovered_ids:
+                at = format_clock(job.not_before or now, now)
+                text += f"\n⏳ {job_label(job)} retries at {at} ({job.reason})."
+        if line := self._limit_line():
+            text += f"\n{line}"
         if self.worker.held:
             text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
         await self.notifier.send(text)
         for job in self.store.review_jobs():  # a ❓ lost to a crash or a failed send
             if not self.store.questions_sent(job):
                 await self.ask(job)
+        self.notifier.start()
         self.worker.start()
 
     async def shutdown(self, app: Application | None = None) -> None:
         """post_stop: kill a running claude and wait until it is really gone.
 
         claude has its own process group, so returning early would leave it running. The job
-        stays RUNNING in the database and becomes INTERRUPTED at the next start.
+        stays RUNNING in the database and is resumed at the next start.
         """
         current = self.worker.current
         if current is not None:
             await self.notifier.send(
                 f"⛔ {current.label} stopped — the bot is shutting down."
-                " It will show as interrupted after the restart."
+                " It resumes automatically after the restart."
             )
         grace = current.spec.kill_grace_s if current else 0.0
         if not await self.worker.stop(grace + SHUTDOWN_MARGIN_S):
             log.error("run did not stop in time")
+        await self.notifier.stop()
         with contextlib.suppress(Exception):
             self.store.close()
 
@@ -280,6 +318,8 @@ class CtcBot:
         message = update.effective_message
         if message is None or not message.text:
             return
+        if self.notifier.pending:  # an update arrived, so Telegram is reachable again
+            await self.notifier.flush()
         # A reply to a ❓ message is always an answer, whatever it says.
         replied = message.reply_to_message
         asked = self.store.message_job(replied.message_id) if replied else None
@@ -334,6 +374,15 @@ class CtcBot:
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Not the update itself: its repr contains the message text.
         update_id = update.update_id if isinstance(update, Update) else None
+        error = context.error
+        if (
+            update_id is None
+            and isinstance(error, NetworkError)
+            and not isinstance(error, BadRequest)
+        ):
+            # Polling while Telegram is unreachable: PTB retries on its own; no traceback spam.
+            log.warning("Telegram unreachable while polling: %s", error)
+            return
         log.error("error while handling update %s", update_id, exc_info=context.error)
 
     # --- registry (re-read on every command) ----------------------------------------------------
@@ -395,6 +444,7 @@ class CtcBot:
 
         ahead = self.worker.current is not None or self.store.next_job() is not None
         held = self.worker.held
+        blocked = self._blocked()
         jobs = [
             NewJob(n, rows[n].title, rows[n].model_for(project), rows[n].effort_for(project))
             for n in numbers
@@ -403,7 +453,7 @@ class CtcBot:
         self.worker.wake()
 
         lines = []
-        if len(created) > 1 or ahead or held:
+        if len(created) > 1 or ahead or held or blocked:
             if len(created) > 1:
                 order = " → ".join(j.task_no for j in created)
                 head = f"📥 Chain {chain.id}: {project.name} {order} ({len(created)} tasks)"
@@ -413,6 +463,8 @@ class CtcBot:
                 head += f" — queue held ({held}); send resume to start"
             elif self.worker.current is not None:
                 head += f" — after {self.worker.current.label}"
+            elif blocked:
+                head += f" — {blocked}"
             lines.append(head)
         if allowlist_ignored(project):
             lines.append(
@@ -471,16 +523,32 @@ class CtcBot:
         return "⏸️ Holding: nothing new starts until you send resume."
 
     def resume(self) -> str:
-        if not self.worker.release():
+        released = self.worker.release()
+        lifted = self.worker.lift_limit()
+        if not released and not lifted:
             return "Not held."
         waiting = len(self.store.waiting_jobs())
-        return f"🟢 Released — {_plural(waiting, 'job')} waiting."
+        lines = []
+        if lifted:
+            lines.append("🟢 Usage-limit pause lifted — trying again now.")
+        if released or not lifted:
+            lines.append(f"🟢 Released — {_plural(waiting, 'job')} waiting.")
+        return "\n".join(lines)
 
     def cancel(self) -> str:
         current = self.worker.cancel_current()
-        if current is None:
+        if current is not None:
+            return f"Cancelling {current.label}…"
+        timers = self.store.timer_jobs()
+        if not timers:
             return "Nothing is running."
-        return f"Cancelling {current.label}…"
+        what = "retry" if timers[0].status == "RETRY_WAIT" else "resume after the usage limit"
+        job, chain = self.store.cancel_waiting(timers[0].id)
+        self.worker.wake()
+        return (
+            f"⛔ {job_label(job)} cancelled (it was waiting to {what})."
+            + self.worker._follow_up(job, chain)
+        )
 
     def continue_chain(self, chain_id: int) -> str | None:
         paused = self.store.paused_chains()
@@ -496,13 +564,15 @@ class CtcBot:
             return f"Chain {chain_id} is {chain.status.lower()}, not paused."
         job = self.store.continue_chain(chain_id, continue_prompt)
         self.worker.wake()
-        if self.worker.current is not None or self.worker.held:
+        blocked = self._blocked()
+        if self.worker.current is not None or self.worker.held or blocked:
             target = job_label(job) if job else "the next task"
-            why = (
-                f"queue held ({self.worker.held})"
-                if self.worker.held
-                else "waits for the current job"
-            )
+            if self.worker.held:
+                why = f"queue held ({self.worker.held})"
+            elif self.worker.current is not None:
+                why = "waits for the current job"
+            else:
+                why = blocked
             return f"🔁 Chain {chain_id} continues with {target} — {why}."
         return None  # ▶️ follows
 
@@ -510,7 +580,7 @@ class CtcBot:
 
     async def ask(self, job: Job) -> None:
         """Send a job's ❓ message and remember its id, so a reply to it answers the job."""
-        ids = await self.notifier.send_tracked(question_message(job))
+        ids = await self.notifier.send_tracked(question_message(job), (job.id, job.review_round))
         self.store.record_messages(ids, job)
 
     async def send_questions(self) -> None:
@@ -568,6 +638,8 @@ class CtcBot:
             )
         if self.worker.current is not None:
             return f"📝 Answers saved. {label} resumes after {self.worker.current.label}."
+        if blocked := self._blocked():
+            return f"📝 Answers saved. {label} resumes later — {blocked}."
         return None
 
     def _answer_tip(self) -> str:
@@ -596,9 +668,59 @@ class CtcBot:
             text += f" Chain {chain.id} goes on with {job_label(waiting[0])}."
         if waiting and self.worker.held:
             text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
+        elif waiting and (blocked := self._blocked()):
+            text += f"\nIt starts later — {blocked}."
         return text
 
     # --- status ---------------------------------------------------------------------------------
+
+    def _blocked(self) -> str | None:
+        """Why a new job won't start now, apart from `stop` and a running job (task 08)."""
+        now = self.store.now()
+        if pause := self.worker.limit_pause:
+            at = format_clock(pause["until"], now)
+            return (
+                f"usage limit, the queue resumes at {at}"
+                if pause.get("known")
+                else f"usage limit, next check at {at}"
+            )
+        timers = self.store.timer_jobs()
+        if timers and self.worker.current is None:
+            first = timers[0]
+            at = format_clock(first.not_before or now, now)
+            return f"after {job_label(first)}, which retries at {at}"
+        return None
+
+    def _limit_line(self) -> str | None:
+        pause = self.worker.limit_pause
+        if pause is None:
+            return None
+        at = format_clock(pause["until"], self.store.now())
+        if pause.get("known"):
+            return f"⏸️ Usage limit — resuming at {at}. Send resume to try now."
+        return f"⏸️ Usage limit — reset time unknown, next check at {at}. Send resume to try now."
+
+    def _timer_lines(self) -> list[str]:
+        now = self.store.now()
+        lines = []
+        for job in self.store.timer_jobs():
+            if job.status == "RETRY_WAIT":
+                at = format_clock(job.not_before or now, now)
+                lines.append(f"⏳ {job_label(job)} retries at {at} — {job.reason}")
+            else:
+                lines.append(f"⏸️ {job_label(job)} waits for the usage limit")
+        return lines
+
+    def _usage_line(self) -> str | None:
+        windows = self.store.get_kv(RATE_KEY)
+        if not isinstance(windows, dict):
+            return None
+        parts = []
+        for name, window in windows.items():
+            utilization = window.get("utilization") if isinstance(window, dict) else None
+            if isinstance(utilization, int | float):
+                parts.append(f"{WINDOW_NAMES.get(name, name)} {round(utilization * 100)}%")
+        return "Usage: " + " · ".join(parts) if parts else None
 
     def _paused_lines(self) -> list[str]:
         lines = []
@@ -625,12 +747,17 @@ class CtcBot:
             lines = [line]
             if current.last_tool:
                 lines.append(f"Last tool: {current.last_tool}")
+        lines.extend(self._timer_lines())
         waiting = self.store.waiting_jobs()
         if waiting:
             lines.append(f"Queue: {_plural(len(waiting), 'job')} waiting")
         if self.worker.held:
             lines.append(f"⏸️ Held: {self.worker.held} — send resume")
+        if limit := self._limit_line():
+            lines.append(limit)
         lines.extend(self._paused_lines())
+        if usage := self._usage_line():
+            lines.append(usage)
         recent = self.store.recent_results(3)
         if recent:
             lines.append("Recent:")
@@ -645,14 +772,21 @@ class CtcBot:
         paused_ids = {c.id for c, _, _ in self.store.paused_chains()}
         if waiting:
             lines.append(f"Queue ({len(waiting)}):")
+            now = self.store.now()
             for job in waiting:
                 note = " (paused)" if job.chain_id in paused_ids else ""
+                if job.status == "RETRY_WAIT":
+                    note = f" (retry at {format_clock(job.not_before or now, now)})"
+                elif job.status == "LIMIT_WAIT":
+                    note = " (usage limit)"
                 lines.append(f"chain {job.chain_id} · {job_label(job)} · {model_effort(job)}{note}")
         else:
             lines.append("Queue is empty.")
         lines.extend(self._paused_lines())
         if self.worker.held:
             lines.append(f"⏸️ Held: {self.worker.held} — send resume")
+        if limit := self._limit_line():
+            lines.append(limit)
         return "\n".join(lines)
 
 
@@ -736,7 +870,8 @@ def build_application(
 
     app = builder.post_init(post_init).post_stop(post_stop).build()
     store = store or Store(settings.ctc_data_dir / DB_FILE)
-    bot = CtcBot(settings, Notifier(app.bot, settings.allowed_user_id, redactor), store, run=run)
+    notifier = Notifier(app.bot, settings.allowed_user_id, redactor, outbox=store)
+    bot = CtcBot(settings, notifier, store, run=run)
     holder["bot"] = bot
     bot.register(app)
     return app, bot

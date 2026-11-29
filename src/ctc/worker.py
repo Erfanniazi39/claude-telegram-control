@@ -1,16 +1,19 @@
-"""The single worker: picks the next job, runs it, stores the outcome, notifies (§3).
+"""The single worker: picks the next job, runs it, stores the outcome, notifies (§3, §7).
 
 One job at a time, globally (D5/D17). Every state change is committed before the worker acts:
-`start_job` before the process is spawned, `finish_job` before the outcome is sent. Retries,
-usage-limit waits and automatic restart recovery come in task 08; until then a transient error or a
-usage limit ends the job as FAILED (the limit also holds the queue) and a job found RUNNING at
-startup becomes INTERRUPTED.
+`start_job` before the process is spawned, `finish_job` / `wait_job` before a message is sent.
+
+Task 08: a transient error or a first timeout puts the job in RETRY_WAIT (backoff from
+`RetryPolicy`); a usage limit puts it in LIMIT_WAIT and pauses the whole queue until the reset
+(kv `limit_pause`); a job found RUNNING at startup is resumed automatically. All waiting uses the
+store's clock, so tests drive time instead of sleeping.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import signal
@@ -29,25 +32,53 @@ from ctc.notifier import (
     task_label,
 )
 from ctc.registry import Project
+from ctc.retry import ERROR_CLASS, Plan, RetryPolicy, finish_from, plan_outcome
 from ctc.runner import RunOutcome, RunSpec, describe_tool, run_task
 
 log = logging.getLogger("ctc.worker")
 
+__all__ = ["Worker", "continue_prompt", "finish_from", "interrupted_prompt"]
+
 HOLD_KEY = "worker_hold"
+LIMIT_KEY = "limit_pause"  # {"until": unix s, "known": bool}: nothing starts before `until`
+RATE_KEY = "rate_limit"  # latest rate_limit_info per window
+WARNED_KEY = "usage_warned"  # window → resetsAt already warned about
+WARN_UTILIZATION = 0.75
 IDLE_POLL_S = 60.0  # safety net; the bot wakes the worker on every change
 LEFTOVER_GRACE_S = 5.0
+GIT_TIMEOUT_S = 20.0
 
 RunFunction = Callable[..., Awaitable[RunOutcome]]
 ProjectResolver = Callable[[str], "Project | str"]  # name → project, or an error text
+DirtyCheck = Callable[[Path], Awaitable[bool]]
+
+WINDOW_NAMES = {
+    "five_hour": "5-hour",
+    "seven_day": "7-day",
+    "seven_day_opus": "7-day Opus",
+    "seven_day_sonnet": "7-day Sonnet",
+}
 
 # --- resume prompts (§3) ------------------------------------------------------------------------
 
 
-def interrupted_prompt(job: Job) -> str:
+def interrupted_prompt(job: Job, reason: str | None = None) -> str:
     return (
-        f"CTC: the previous run of task {job.task_no} was interrupted ({job.reason or 'unknown'})."
+        f"CTC: the previous run of task {job.task_no} was interrupted"
+        f" ({reason or job.reason or 'unknown'})."
         " Continue the task from where you stopped. First check git status, recent commits and the"
         " tracker task, so you don't redo or duplicate finished steps."
+    )
+
+
+def dirty_prompt(job: Job) -> str:
+    """Restart recovery when the project's working tree has uncommitted changes."""
+    return (
+        f"CTC: you were interrupted while working on task {job.task_no} (the bot restarted), and"
+        " the working tree has uncommitted changes. Check git status and git diff first: finish"
+        " the task if the changes are yours and sound, or clean up what is half-done, then"
+        " continue per CLAUDE.md. Don't redo finished steps or create duplicate commits or"
+        " reports."
     )
 
 
@@ -66,43 +97,29 @@ def continue_prompt(job: Job) -> str:
     )
 
 
-# --- outcome → job state ------------------------------------------------------------------------
-
-
-def finish_from(outcome: RunOutcome, now: float | None = None) -> tuple[Finish, str | None]:
-    """The job's final state for an outcome, and a reason to hold the queue (or None)."""
-    common = {
-        "num_turns": outcome.num_turns,
-        "duration_ms": outcome.wall_ms,
-        "cost_usd": outcome.cost_usd,
-        "session_started": outcome.session_started,
-    }
-    result = outcome.result
-    if outcome.kind == "result" and result is not None:
-        return (
-            Finish(
-                status=result.status,
-                reason=None if result.status == "DONE" else result.summary,
-                result_json=result.model_dump_json(),
-                summary=result.summary,
-                commit_hash=result.commit,
-                tests=result.tests,
-                **common,
-            ),
-            None,
+async def git_is_dirty(folder: Path) -> bool:
+    """True if `git status --porcelain` lists anything. Errors count as clean."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "-C",
+            str(folder),
+            "status",
+            "--porcelain",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-    if outcome.kind == "cancelled":
-        return Finish(
-            status="CANCELLED", cancel_reason="cancelled", reason="cancelled", **common
-        ), None
-    hold = None
-    if outcome.kind == "usage_limit":
-        reset = f", resets {format_clock(outcome.reset_at, now)}" if outcome.reset_at else ""
-        hold = f"usage limit{reset}"
-    elif outcome.kind == "config_error" and outcome.hold:
-        hold = f"fix on the PC: {outcome.reason}"
-    summary = result.summary if result is not None else None
-    return Finish(status="FAILED", reason=outcome.reason, summary=summary, **common), hold
+    except OSError:
+        return False
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), GIT_TIMEOUT_S)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        return False
+    return proc.returncode == 0 and bool(out.strip())
 
 
 # --- leftover processes after a crash (§7.3) ----------------------------------------------------
@@ -146,10 +163,19 @@ class Current:
     cancel: asyncio.Event
     chain_size: int
     last_tool: str | None = None
+    from_status: str = "QUEUED"  # the state the job was launched from
 
     @property
     def label(self) -> str:
         return task_label(self.job.project, self.job.task)
+
+
+@dataclass
+class Recovered:
+    """A job found RUNNING at startup and what was done with it."""
+
+    job: Job  # after recovery: RETRY_WAIT (resumes now) or FAILED (too many restarts)
+    dirty: bool  # the project's working tree had uncommitted changes
 
 
 def job_label(job: Job) -> str:
@@ -170,6 +196,8 @@ class Worker:
         run: RunFunction = run_task,
         claude_bin: str | None = None,
         idle_poll_s: float = IDLE_POLL_S,
+        policy: RetryPolicy | None = None,
+        git_dirty: DirtyCheck = git_is_dirty,
     ):
         self.store = store
         self.notifier = notifier
@@ -177,7 +205,10 @@ class Worker:
         self._run_task = run
         self._claude_bin = claude_bin
         self._idle_poll_s = idle_poll_s
+        self.policy = policy or RetryPolicy()
+        self._git_dirty = git_dirty
         self._wake = asyncio.Event()
+        self._background: set[asyncio.Task] = set()
         self.current: Current | None = None
         self.task: asyncio.Task | None = None
 
@@ -185,7 +216,7 @@ class Worker:
 
     @property
     def held(self) -> str | None:
-        """Why the queue is held (`stop`, a usage limit, an auth problem), or None."""
+        """Why the queue is held (`stop`, an auth problem), or None."""
         value = self.store.get_kv(HOLD_KEY)
         return value.get("reason", "held") if isinstance(value, dict) else None
 
@@ -198,6 +229,23 @@ class Worker:
         self.wake()
         return was_held
 
+    @property
+    def limit_pause(self) -> dict | None:
+        """The usage-limit pause while it lasts: {"until": unix s, "known": bool}."""
+        value = self.store.get_kv(LIMIT_KEY)
+        if isinstance(value, dict) and value.get("until", 0) > self.store.now():
+            return value
+        return None
+
+    def lift_limit(self) -> bool:
+        """`resume` during a usage-limit pause: try again now. True if a pause was lifted."""
+        lifted = self.limit_pause is not None
+        self.store.delete_kv(LIMIT_KEY)
+        if lifted:
+            self.store.limit_waits_due_now()
+        self.wake()
+        return lifted
+
     def wake(self) -> None:
         self._wake.set()
 
@@ -207,13 +255,21 @@ class Worker:
             current.cancel.set()
         return current
 
+    def next_runnable(self) -> Job | None:
+        """The job the worker would launch now, or None (held, limit pause, nothing due)."""
+        if self.held or self.limit_pause:
+            return None
+        return self.store.next_job()
+
     def start(self) -> asyncio.Task:
         self.task = asyncio.create_task(self._loop(), name="ctc-worker")
         return self.task
 
     async def stop(self, timeout: float) -> bool:
         """Shutdown: cancel the loop, which kills a running claude. The job stays RUNNING in
-        the database and is reported as INTERRUPTED after the restart. True if it stopped."""
+        the database and is resumed after the restart. True if it stopped."""
+        for task in list(self._background):
+            task.cancel()
         task = self.task
         if task is None or task.done():
             return True
@@ -221,23 +277,51 @@ class Worker:
         _, pending = await asyncio.wait({task}, timeout=timeout)
         return not pending
 
-    async def recover(self) -> list[Job]:
-        """Startup: RUNNING jobs → INTERRUPTED (chains paused); leftover claude groups killed."""
-        jobs = self.store.recover_interrupted()
+    async def recover(self) -> list[Recovered]:
+        """Startup (§7.3): leftover claude groups are killed; every job found RUNNING goes to
+        RETRY_WAIT, due now, to be resumed (or FAILED after too many restarts in a row). If the
+        project's working tree is dirty, the resume prompt says to finish or clean up."""
+        jobs = self.store.running_jobs()
         for job in jobs:
             if job.pid:
                 await kill_leftover(job.pid)
-        return jobs
+        recovered = []
+        for job in jobs:
+            project = self._resolve(job.project)
+            dirty = not isinstance(project, str) and await self._git_dirty(project.path)
+            prompt = dirty_prompt(job) if dirty else interrupted_prompt(job, "bot restarted")
+            after = self.store.recover_job(job.id, prompt, self.policy.max_restarts)
+            log.warning(
+                "recovered job %d (%s): %s%s",
+                job.id,
+                job_label(job),
+                after.status,
+                ", working tree dirty" if dirty else "",
+            )
+            recovered.append(Recovered(after, dirty))
+        return recovered
 
     # --- the loop -------------------------------------------------------------------------------
+
+    def _wait_s(self) -> float:
+        """How long to sleep when nothing can start: until the next timer, at most the poll."""
+        now = self.store.now()
+        wait = self._idle_poll_s
+        if pause := self.limit_pause:
+            wait = min(wait, pause["until"] - now)
+        elif not self.held and (timers := self.store.timer_jobs()):
+            wait = min(wait, (timers[0].not_before or now) - now)
+        return max(wait, 0.0)
 
     async def _loop(self) -> None:
         while True:
             self._wake.clear()
-            job = None if self.held else self.store.next_job()
+            job = self.next_runnable()
+            if job is not None and job.status == "QUEUED" and await self._limit_precheck():
+                job = None
             if job is None:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), self._idle_poll_s)
+                    await asyncio.wait_for(self._wake.wait(), self._wait_s())
                 continue
             try:
                 await self.run_job(job)
@@ -272,6 +356,7 @@ class Worker:
 
     async def run_job(self, job: Job) -> None:
         project = self._resolve(job.project)
+        from_status = job.status
         self.store.start_job(job.id)  # written before acting
         if isinstance(project, str):
             finished, chain = self.store.finish_job(
@@ -284,7 +369,9 @@ class Worker:
 
         spec = self._spec(job, project)
         chain_jobs = self.store.chain_jobs(job.chain_id)
-        current = Current(job, spec, time.monotonic(), asyncio.Event(), len(chain_jobs))
+        current = Current(
+            job, spec, time.monotonic(), asyncio.Event(), len(chain_jobs), from_status=from_status
+        )
         self.current = current
         try:
             await self._run(current, project)
@@ -293,10 +380,12 @@ class Worker:
 
     async def _run(self, current: Current, project: Project) -> None:
         job, spec = current.job, current.spec
-        start = start_message(job.project, job.task, job.model, job.effort)
-        if current.chain_size > 1:
-            start += f" · chain {job.chain_id} ({job.position + 1}/{current.chain_size})"
-        await self.notifier.send(start)
+        # Retries, limit waits and restart recovery launch silently: ⏳ / ⏸️ / 🟢 said so already.
+        if current.from_status == "QUEUED":
+            start = start_message(job.project, job.task, job.model, job.effort)
+            if current.chain_size > 1:
+                start += f" · chain {job.chain_id} ({job.position + 1}/{current.chain_size})"
+            await self.notifier.send(start)
 
         def on_event(event: dict) -> None:
             kind = event.get("type")
@@ -307,6 +396,8 @@ class Worker:
                 for block in (event.get("message") or {}).get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
                         current.last_tool = self.notifier.redactor(describe_tool(block))
+            elif kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
+                self._note_rate_limit(event["rate_limit_info"])
 
         try:
             outcome = await self._run_task(
@@ -326,8 +417,120 @@ class Worker:
             )
             return
 
+        plan = plan_outcome(outcome, job, self.policy, self.store.now())
+        if plan.action == "retry":
+            await self._retry(current, outcome, plan)
+        elif plan.action == "limit":
+            await self._limit(current, outcome, plan)
+        else:
+            await self._finish(current, outcome, plan)
+
+    def _counters(self, outcome: RunOutcome) -> Finish:
+        return Finish(
+            status="RUNNING",
+            num_turns=outcome.num_turns,
+            duration_ms=outcome.wall_ms,
+            cost_usd=outcome.cost_usd,
+            session_started=outcome.session_started,
+        )
+
+    async def _retry(self, current: Current, outcome: RunOutcome, plan: Plan) -> None:
+        job = current.job
+        error_class = ERROR_CLASS.get(outcome.kind, outcome.kind)
+        updated = self.store.wait_job(
+            job.id,
+            "RETRY_WAIT",
+            plan.not_before,
+            reason=f"{error_class}: {plan.reason}",
+            next_prompt=interrupted_prompt(job, f"{error_class}: {plan.reason}"),
+            finish=self._counters(outcome),
+            attempt=True,
+            timeout=plan.timeout,
+        )
+        log.warning(
+            "job %d %s, retry %d/%d at %s",
+            job.id,
+            error_class,
+            updated.attempts,
+            self.policy.max_retries,
+            plan.not_before,
+        )
+        if updated.attempts == 1:  # one ⏳ per series of retries, not one per attempt
+            await self.notifier.send(
+                f"⏳ {job_label(job)} — {error_class}: {plan.reason}."
+                f" Retrying at {format_clock(plan.not_before, self.store.now())}"
+                f" (1/{self.policy.max_retries}). Next message when it ends or gives up."
+            )
+
+    async def _limit(self, current: Current, outcome: RunOutcome, plan: Plan) -> None:
+        job = current.job
+        # The exact usage-limit text is unverified (§7.1): keep the raw line for the docs.
+        log.warning("usage limit; raw result line: %s", json.dumps(outcome.raw_result)[:4000])
+        self.store.log_event("limit_raw", job_id=job.id, result=outcome.raw_result)
+        previous = self.store.get_kv(LIMIT_KEY)
+        self.store.wait_job(
+            job.id,
+            "LIMIT_WAIT",
+            plan.not_before,
+            reason="usage limit",
+            next_prompt=interrupted_prompt(job, "usage limit"),
+            finish=self._counters(outcome),
+        )
+        # A probe that finds the limit still on, with the reset time still unknown, stays quiet.
+        quiet = (
+            current.from_status == "LIMIT_WAIT"
+            and isinstance(previous, dict)
+            and not previous.get("known")
+            and not plan.reset_known
+        )
+        await self._pause_for_limit(plan.not_before, plan.reset_known, job, notify=not quiet)
+
+    async def _pause_for_limit(
+        self, until: int, known: bool, job: Job | None, *, notify: bool = True
+    ) -> None:
+        self.store.set_kv(LIMIT_KEY, {"until": until, "known": known, "since": self.store.now()})
+        if not notify:
+            return
+        at = format_clock(until, self.store.now())
+        if known:
+            text = f"⏸️ Usage limit — resuming at {at}"
+        else:
+            every = round(self.policy.limit_probe_s / 60)
+            text = f"⏸️ Usage limit — reset time unknown, checking at {at} and every {every} min"
+        if job is not None:
+            text += f"\n{job_label(job)} waits; nothing else starts until then."
+        else:
+            text += "\nThe last usage report says the limit is reached, so nothing was started."
+        text += " Send resume to try earlier."
+        await self.notifier.send(text)
+
+    async def _limit_precheck(self) -> bool:
+        """Before a new job (§7.1): a stored window that is `rejected` and resets in the future
+        means the next launch would hit the limit at once, so pause instead. True if paused."""
+        windows = self.store.get_kv(RATE_KEY)
+        if not isinstance(windows, dict):
+            return False
+        now = self.store.now()
+        resets = [
+            int(w["resetsAt"])
+            for w in windows.values()
+            if isinstance(w, dict)
+            and w.get("status") == "rejected"
+            and isinstance(w.get("resetsAt"), int | float)
+            and w["resetsAt"] > now
+        ]
+        if not resets:
+            return False
+        await self._pause_for_limit(max(resets) + self.policy.limit_margin_s, True, None)
+        return True
+
+    async def _finish(self, current: Current, outcome: RunOutcome, plan: Plan) -> None:
+        job, spec = current.job, current.spec
+        finish, hold = plan.finish, plan.hold
+        assert finish is not None
+        if outcome.kind in ERROR_CLASS:  # retries used up: say so in the ⛔ message
+            outcome.reason = finish.reason or outcome.reason
         had_answers = bool(self.store.pending_answers(job.id))
-        finish, hold = finish_from(outcome)
         finished, chain = self.store.finish_job(job.id, finish)
         if hold:
             self.hold(hold)
@@ -348,9 +551,54 @@ class Worker:
                 f" questions and answers.\n{text}"
             )
         if finished.status == "REVIEW":
-            self.store.record_messages(await self.notifier.send_tracked(text), finished)
+            track = (finished.id, finished.review_round)
+            self.store.record_messages(await self.notifier.send_tracked(text, track), finished)
         else:
             await self.notifier.send(text)
+
+    # --- usage windows (§7.1) -------------------------------------------------------------------
+
+    def _note_rate_limit(self, info: dict) -> None:
+        """Store the latest state of every window (for the pre-start check and `status`), and
+        warn once per reset period when a window passes 75 %."""
+        windows: dict[str, dict] = {}
+        if isinstance(info.get("rateLimitType"), str):
+            windows[info["rateLimitType"]] = info
+        for name, window in (info.get("unifiedWindows") or {}).items():
+            if isinstance(window, dict):
+                windows[name] = window
+        if not windows:
+            return
+        stored = self.store.get_kv(RATE_KEY)
+        stored = stored if isinstance(stored, dict) else {}
+        warned = self.store.get_kv(WARNED_KEY)
+        warned = warned if isinstance(warned, dict) else {}
+        warnings = []
+        for name, window in windows.items():
+            entry = {k: window.get(k) for k in ("status", "resetsAt", "utilization")}
+            stored[name] = entry
+            utilization = entry["utilization"]
+            high = isinstance(utilization, int | float) and utilization >= WARN_UTILIZATION
+            reset = entry["resetsAt"]
+            if (entry["status"] == "allowed_warning" or high) and warned.get(name) != reset:
+                warned[name] = reset
+                pct = (
+                    f" at {round(utilization * 100)}%"
+                    if isinstance(utilization, int | float)
+                    else ""
+                )
+                when = (
+                    f", resets {format_clock(int(reset), self.store.now())}"
+                    if isinstance(reset, int | float)
+                    else ""
+                )
+                warnings.append(f"⚠️ Usage: {WINDOW_NAMES.get(name, name)} window{pct}{when}")
+        self.store.set_kv(RATE_KEY, stored)
+        if warnings:
+            self.store.set_kv(WARNED_KEY, warned)
+            task = asyncio.get_running_loop().create_task(self.notifier.send("\n".join(warnings)))
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
 
     # --- message parts --------------------------------------------------------------------------
 

@@ -8,12 +8,15 @@ user content can never break them.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import shlex
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from telegram import Bot, LinkPreviewOptions
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
@@ -25,6 +28,8 @@ log = logging.getLogger("ctc.notifier")
 MESSAGE_LIMIT = 4000  # UTF-16 units; Telegram's own limit is 4096
 QUESTION_MAX = 500
 SEND_ATTEMPTS = 3
+OUTBOX_RETRY_S = 30.0  # how often queued messages are retried while Telegram is unreachable
+LATE_S = 120  # a queued message delivered this much later says when it was written
 
 # --- redaction ----------------------------------------------------------------------------------
 
@@ -268,29 +273,144 @@ def outcome_message(
 # --- sending ------------------------------------------------------------------------------------
 
 
-class Notifier:
-    """Sends text to the owner's private chat. Never raises for Telegram errors."""
+class Outbox(Protocol):
+    """Where undeliverable messages wait (the SQLite store implements it)."""
 
-    def __init__(self, bot: Bot, chat_id: int, redactor: Redactor):
+    def now(self) -> int: ...
+    def outbox_add(
+        self, texts: list[str], job_id: int | None = None, round_: int | None = None
+    ) -> None: ...
+    def outbox_size(self) -> int: ...
+    def outbox_entries(self, limit: int = 20) -> list: ...
+    def outbox_delivered(self, entry_id: int, message_id: int) -> None: ...
+    def outbox_drop(self, entry_id: int) -> None: ...
+
+
+class Notifier:
+    """Sends text to the owner's private chat. Never raises for Telegram errors.
+
+    With an outbox (task 08): a message that can't be sent because Telegram is unreachable is
+    stored, and so is every later one while the outbox is not empty (order is kept). A background
+    flusher retries every `retry_s`; `flush()` is also called when an update arrives, which proves
+    the network is back. A message delivered more than `late_s` late says when it was written.
+    """
+
+    def __init__(
+        self,
+        bot: Bot,
+        chat_id: int,
+        redactor: Redactor,
+        outbox: Outbox | None = None,
+        *,
+        retry_s: float = OUTBOX_RETRY_S,
+        late_s: int = LATE_S,
+        sleep: Callable[[float], Awaitable[object]] | None = None,
+    ):
         self._bot = bot
         self._chat_id = chat_id
         self.redactor = redactor
+        self._outbox = outbox
+        self._retry_s = retry_s
+        self._late_s = late_s
+        self._sleep = sleep
+        self._lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task | None = None
+
+    @property
+    def pending(self) -> int:
+        """Messages waiting in the outbox."""
+        return self._outbox.outbox_size() if self._outbox is not None else 0
 
     async def send(self, text: str) -> bool:
-        ok = True
-        for chunk in split_message(self.redactor(text)):
-            ok = await self._send_chunk(chunk) is not None and ok
+        """True if every part arrived now (False also when it was queued for later)."""
+        _, ok = await self._deliver(text, None)
         return ok
 
-    async def send_tracked(self, text: str) -> list[int]:
-        """Like `send`, but returns the ids of the messages that arrived (for reply mapping)."""
-        ids = []
-        for chunk in split_message(self.redactor(text)):
-            if (message_id := await self._send_chunk(chunk)) is not None:
-                ids.append(message_id)
+    async def send_tracked(self, text: str, track: tuple[int, int] | None = None) -> list[int]:
+        """Like `send`, but returns the ids of the messages that arrived (for reply mapping).
+        `track` = (job id, question round): parts that are queued get mapped when delivered."""
+        ids, _ = await self._deliver(text, track)
         return ids
 
-    async def _send_chunk(self, chunk: str) -> int | None:
+    async def _deliver(self, text: str, track: tuple[int, int] | None) -> tuple[list[int], bool]:
+        chunks = split_message(self.redactor(text))
+        ids: list[int] = []
+        ok = True
+        for index, chunk in enumerate(chunks):
+            if self.pending:  # older messages wait: stay behind them
+                self._queue(chunks[index:], track)
+                return ids, False
+            message_id, retryable = await self._send_chunk(chunk)
+            if message_id is not None:
+                ids.append(message_id)
+                continue
+            ok = False
+            if retryable and self._outbox is not None:
+                self._queue(chunks[index:], track)
+                return ids, False
+        return ids, ok
+
+    def _queue(self, chunks: list[str], track: tuple[int, int] | None) -> None:
+        assert self._outbox is not None
+        job_id, round_ = track if track else (None, None)
+        self._outbox.outbox_add(chunks, job_id, round_)
+        log.warning("Telegram unreachable: %d message part(s) queued", len(chunks))
+
+    # --- the outbox -----------------------------------------------------------------------------
+
+    async def flush(self) -> bool:
+        """Send queued messages in order. True when the outbox is empty afterwards."""
+        if self._outbox is None:
+            return True
+        async with self._lock:
+            sent = 0
+            while entries := self._outbox.outbox_entries(20):
+                for entry in entries:
+                    text = entry.text
+                    if self._outbox.now() - entry.created_at >= self._late_s:
+                        text = f"🕓 from {format_clock(entry.created_at)}: {text}"
+                    message_id, retryable = await self._send_chunk(text)
+                    if message_id is not None:
+                        self._outbox.outbox_delivered(entry.id, message_id)
+                        sent += 1
+                    elif retryable:
+                        return False
+                    else:  # Telegram refuses it for good; waiting won't help
+                        self._outbox.outbox_drop(entry.id)
+            if sent:
+                log.info("outbox flushed: %d message part(s) delivered", sent)
+            return True
+
+    def wake_flush(self) -> None:
+        self._wake.set()
+
+    def start(self) -> None:
+        if self._outbox is not None and self._task is None:
+            self._task = asyncio.create_task(self._flush_loop(), name="ctc-outbox")
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _flush_loop(self) -> None:
+        while True:
+            self._wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), self._retry_s)
+            if self.pending:
+                try:
+                    await self.flush()
+                except Exception:
+                    log.exception("outbox flush failed")
+
+    # --- one message part -----------------------------------------------------------------------
+
+    async def _send_chunk(self, chunk: str) -> tuple[int | None, bool]:
+        """(message id or None, whether a later try could work)."""
         timed_out = False
         for attempt in range(1, SEND_ATTEMPTS + 1):
             try:
@@ -299,7 +419,7 @@ class Notifier:
                     text=chunk,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-                return getattr(sent, "message_id", 0)  # None only from test doubles
+                return getattr(sent, "message_id", 0), False  # None only from test doubles
             except RetryAfter as exc:
                 wait = exc.retry_after
                 if isinstance(wait, timedelta):
@@ -307,20 +427,20 @@ class Notifier:
                 error, delay = exc, min(float(wait) + 1, 60.0)
             except BadRequest as exc:  # a NetworkError subclass, but retrying can't help
                 log.error("send rejected: %s", exc)
-                return None
+                return None, False
             except TimedOut as exc:
                 # The message may have arrived, so retry only once (a duplicate beats a loss).
                 if timed_out:
                     log.error("send timed out twice")
-                    return None
+                    return None, True
                 timed_out, error, delay = True, exc, 2.0
             except NetworkError as exc:
                 error, delay = exc, 2.0 * attempt
             except TelegramError as exc:
                 log.error("send failed: %s", exc)
-                return None
+                return None, False
             log.warning("send attempt %d failed: %s", attempt, type(error).__name__)
             if attempt < SEND_ATTEMPTS:
-                await asyncio.sleep(delay)
+                await (self._sleep or asyncio.sleep)(delay)
         log.error("message not sent after %d attempts", SEND_ATTEMPTS)
-        return None
+        return None, True

@@ -1,9 +1,10 @@
 from pathlib import Path
 
 import pytest
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
 
 from ctc import notifier
+from ctc.db import NewJob, Store
 from ctc.notifier import (
     Notifier,
     Redactor,
@@ -93,11 +94,15 @@ class FakeBot:
     def __init__(self, errors=()):
         self.errors = list(errors)
         self.sent: list[dict] = []
+        self.down = False
 
     async def send_message(self, **kwargs):
+        if self.down:
+            raise NetworkError("down")
         if self.errors:
             raise self.errors.pop(0)
         self.sent.append(kwargs)
+        return type("Message", (), {"message_id": len(self.sent)})()
 
 
 @pytest.fixture
@@ -194,3 +199,85 @@ def test_no_resume_hint_without_a_session_and_denials_are_listed():
 def test_resume_command_quotes_but_keeps_tilde():
     folder = Path.home() / "My Projects" / "x"
     assert resume_command(folder, "s") == "cd ~/'My Projects/x' && claude --resume s"
+
+
+# --- outbox (task 08) ---------------------------------------------------------------------------
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_800_000_000
+
+    def __call__(self):
+        return self.t
+
+
+async def nap(_):
+    pass
+
+
+@pytest.fixture
+def outbox(tmp_path):
+    store = Store(tmp_path / "ctc.db", clock=Clock())
+    yield store
+    store.close()
+
+
+def texts(bot):
+    return [m["text"] for m in bot.sent]
+
+
+async def test_a_long_message_queues_from_the_part_that_failed(outbox):
+    bot = FakeBot()
+    notifier = Notifier(bot, 1, redactor, outbox, sleep=nap)
+    calls = 0
+    original = bot.send_message
+
+    async def second_part_fails(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise NetworkError("down")
+        return await original(**kwargs)
+
+    bot.send_message = second_part_fails
+    assert await notifier.send("a " * 2010 + "end") is False
+    assert len(bot.sent) == 1 and notifier.pending == 1
+    assert await notifier.send(TOKEN) is False  # queued behind, without trying
+    assert outbox.outbox_entries()[1].text == "<redacted>"  # stored redacted
+    bot.send_message = original
+    outbox._clock.t += 60  # not late enough for the 🕓 note
+    assert await notifier.flush() and notifier.pending == 0
+    assert texts(bot)[1].endswith("end") and texts(bot)[2] == "<redacted>"
+
+
+async def test_flush_stops_at_the_first_network_failure_and_drops_refused_parts(outbox):
+    bot = FakeBot()
+    notifier = Notifier(bot, 1, redactor, outbox, sleep=nap)
+    outbox.outbox_add(["one", "two"])
+    bot.down = True
+    assert await notifier.flush() is False and notifier.pending == 2
+    bot.down = False
+    bot.errors = [Forbidden("blocked")]
+    outbox._clock.t += 600
+    assert await notifier.flush() is True
+    (only,) = texts(bot)  # "one" was refused for good and dropped
+    assert only.startswith("🕓 from ") and only.endswith(": two")
+
+
+async def test_timed_out_twice_is_queued_and_a_queued_question_is_mapped(outbox):
+    _, (job,) = outbox.add_chain("p", "run p 1", [NewJob(1, "T", "sonnet", "low")])
+    bot = FakeBot([TimedOut(), TimedOut()])
+    notifier = Notifier(bot, 1, redactor, outbox, sleep=nap)
+    assert await notifier.send_tracked("❓ question", (job.id, 0)) == []
+    assert outbox.questions_sent(job)
+    assert await notifier.flush()
+    assert outbox.message_job(1)[0].id == job.id
+
+
+async def test_without_an_outbox_a_failed_send_is_only_logged():
+    bot = FakeBot()
+    bot.down = True
+    notifier = Notifier(bot, 1, redactor, sleep=nap)
+    assert await notifier.send("hi") is False
+    assert notifier.pending == 0 and await notifier.flush()

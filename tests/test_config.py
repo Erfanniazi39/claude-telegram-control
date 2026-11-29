@@ -52,3 +52,20 @@ def test_invalid_value_is_not_echoed(env_file, capsys):
     assert "ALLOWED_USER_ID (invalid)" in err
     assert "not-a-number" not in err
     assert FAKE_TOKEN not in err
+
+
+def test_retry_settings_are_configurable_and_checked(env_file, monkeypatch, capsys):
+    from ctc.retry import RetryPolicy
+
+    env_file.write_text(f"TELEGRAM_BOT_TOKEN={FAKE_TOKEN}\nALLOWED_USER_ID=42\n")
+    policy = RetryPolicy.from_settings(load_settings())
+    assert (policy.backoff_s, policy.limit_probe_s) == ((120, 600, 1800), 1800)
+
+    monkeypatch.setenv("CTC_RETRY_BACKOFF_MINUTES", "1,5")
+    monkeypatch.setenv("CTC_LIMIT_PROBE_MINUTES", "15")
+    policy = RetryPolicy.from_settings(load_settings())
+    assert (policy.backoff_s, policy.max_retries, policy.limit_probe_s) == ((60, 300), 2, 900)
+
+    monkeypatch.setenv("CTC_RETRY_BACKOFF_MINUTES", "soon")
+    assert main([]) == 2
+    assert "CTC_RETRY_BACKOFF_MINUTES (invalid)" in capsys.readouterr().err

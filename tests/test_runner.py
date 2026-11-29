@@ -182,6 +182,21 @@ async def test_usage_limit_reset_from_text(make_spec, scenario):
     assert 0 < out.reset_at - time.time() <= 24 * 3600
 
 
+async def test_usage_limit_real_result_line(make_spec, scenario):
+    scenario("usage_limit_real")
+    out = await run_task(make_spec())
+    assert out.kind == "usage_limit"
+    assert out.reason == "You've hit your 5-hour limit · resets 3:10pm (Asia/Tehran)"
+    when = datetime.fromtimestamp(out.reset_at, ZoneInfo("Asia/Tehran"))
+    assert (when.hour, when.minute) == (15, 10)
+
+
+async def test_usage_limit_unknown_reset_is_none(make_spec, scenario):
+    scenario("usage_limit_unknown")
+    out = await run_task(make_spec())
+    assert (out.kind, out.reset_at) == ("usage_limit", None)
+
+
 async def test_auth_error_holds(make_spec, scenario):
     scenario("auth")
     out = await run_task(make_spec())

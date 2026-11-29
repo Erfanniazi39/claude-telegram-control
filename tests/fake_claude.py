@@ -46,15 +46,22 @@ def init(argv: list[str]) -> None:
     )
 
 
-def rate_limit(status: str = "allowed", resets_at: int = 1796112000) -> None:
+def rate_limit(
+    status: str = "allowed",
+    resets_at: int = 1796112000,
+    window: str = "five_hour",
+    utilization: float | None = None,
+) -> None:
+    if utilization is None:
+        utilization = 1.0 if status == "rejected" else 0.2
     emit(
         {
             "type": "rate_limit_event",
             "rate_limit_info": {
                 "status": status,
                 "resetsAt": resets_at,
-                "rateLimitType": "five_hour",
-                "utilization": 1.0 if status == "rejected" else 0.2,
+                "rateLimitType": window,
+                "utilization": utilization,
             },
         }
     )
@@ -132,7 +139,10 @@ def main() -> int:
     init(argv)
     rate_limit("rejected" if scenario == "usage_limit" else "allowed")
 
-    if scenario in ("done", "no_conversation"):
+    if scenario == "usage_warning":
+        rate_limit("allowed_warning", 1796200000, "seven_day", 0.8)
+
+    if scenario in ("done", "no_conversation", "usage_warning"):
         tool_use("Bash", {"command": "uv run pytest"})
         structured(argv, ok("DONE"))
     elif scenario == "custom":
@@ -182,6 +192,28 @@ def main() -> int:
             argv,
             is_error=True,
             result="Usage limit reached · resets 11:30pm (Europe/Berlin)",
+            terminal_reason="api_error",
+            api_error_status=429,
+        )
+        return 1
+    elif scenario == "usage_limit_real":  # the result line of a real hit (2026-11-29), no event
+        result(
+            argv,
+            is_error=True,
+            result="You've hit your 5-hour limit · resets 3:10pm (Asia/Tehran)",
+            terminal_reason="api_error",
+            api_error_status=429,
+            api_error_type="rate_limit_error",
+            api_error="usage_limit_reached",
+            total_cost_usd=0,
+            num_turns=1,
+        )
+        return 1
+    elif scenario == "usage_limit_unknown":  # no rejected event and no reset time in the text
+        result(
+            argv,
+            is_error=True,
+            result="Usage limit reached",
             terminal_reason="api_error",
             api_error_status=429,
         )

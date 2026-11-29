@@ -4,9 +4,10 @@ import sqlite3
 
 import pytest
 
-from ctc.db import Finish, NewJob, Store
+from ctc.db import OUTBOX_MAX, Finish, NewJob, Store
+from ctc.retry import RetryPolicy, finish_from, parse_minutes, plan_outcome
 from ctc.runner import RunOutcome, TaskResult
-from ctc.worker import continue_prompt, finish_from
+from ctc.worker import continue_prompt
 
 
 class Clock:
@@ -38,16 +39,16 @@ def run_to(store, job, status, **kw):
 
 
 def test_migrations_build_the_schema_on_an_empty_db(store, tmp_path):
-    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 2
+    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 3
     tables = {
         r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    assert tables == {"chains", "jobs", "answers", "events", "tg_messages", "kv"}
+    assert tables == {"chains", "jobs", "answers", "events", "tg_messages", "kv", "outbox"}
     assert store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert store.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     store.close()
     again = Store(tmp_path / "ctc.db")  # reopening applies nothing twice
-    assert again.schema_version() == 2
+    assert again.schema_version() == 3
     again.close()
 
 
@@ -144,25 +145,105 @@ def test_clear_cancels_waiting_jobs_and_open_chains(store):
     assert [j.id for j in store.recent_results()] == [a1.id]  # cleared jobs aren't "results"
 
 
-def test_recover_marks_running_jobs_interrupted(store):
+def test_recover_puts_a_running_job_back_in_line_and_fails_after_three_restarts(store):
+    _, (a1, a2) = store.add_chain("p", "run p 1-2", jobs(1, 2))
+    for restart in (1, 2):
+        store.start_job(a1.id)
+        store.set_pid(a1.id, 4321)
+        (found,) = store.running_jobs()
+        assert (found.id, found.pid) == (a1.id, 4321)
+        job = store.recover_job(a1.id, f"resume {restart}", max_restarts=3)
+        assert (job.status, job.reason, job.pid, job.restarts) == (
+            "RETRY_WAIT",
+            "bot restarted",
+            None,
+            restart,
+        )
+        assert job.not_before <= store.now() and job.next_prompt == f"resume {restart}"
+        assert job.attempts == 0  # a restart is not a retry
+        assert store.next_job().id == a1.id  # due at once, before the rest of the chain
+    store.start_job(a1.id)
+    job = store.recover_job(a1.id, "resume 3", max_restarts=3)
+    assert (job.status, job.reason) == ("FAILED", "interrupted by 3 restarts in a row")
+    assert store.chain(a1.chain_id).status == "PAUSED"
+    assert store.running_jobs() == []
+    resumed = store.continue_chain(a1.chain_id, continue_prompt)
+    assert resumed.status == "QUEUED"
+
+
+def test_a_normal_end_resets_the_restart_count(store):
+    _, (a1,) = store.add_chain("p", "run p 1", jobs(1))
+    store.start_job(a1.id)
+    store.recover_job(a1.id, "x", max_restarts=3)
+    store.start_job(a1.id)
+    job = store.wait_job(a1.id, "RETRY_WAIT", store.now() + 120, reason="r", next_prompt="p")
+    assert job.restarts == 0
+
+
+def test_wait_job_keeps_the_chain_active_and_blocks_other_chains(store):
+    _, (a1, a2) = store.add_chain("p", "run p 1-2", jobs(1, 2))
+    _, (b1,) = store.add_chain("q", "run q 1", jobs(1))
+    store.start_job(a1.id)
+    due = store.now() + 600
+    finish = Finish(status="RUNNING", num_turns=3, duration_ms=1000, session_started=True)
+    job = store.wait_job(
+        a1.id,
+        "RETRY_WAIT",
+        due,
+        reason="transient error: boom",
+        next_prompt="go on",
+        finish=finish,
+        attempt=True,
+    )
+    assert (job.status, job.attempts, job.timeouts, job.not_before) == ("RETRY_WAIT", 1, 0, due)
+    assert (job.session_started, job.duration_ms, job.next_prompt) == (1, 1000, "go on")
+    assert store.chain(a1.chain_id).status == "ACTIVE"
+    assert store.next_job() is None  # nothing else starts while a job waits to be retried
+    assert [j.id for j in store.timer_jobs()] == [a1.id]
+    with pytest.raises(RuntimeError):
+        store.wait_job(a1.id, "RETRY_WAIT", due, reason="r", next_prompt="p")  # not running
+    store._clock.t = due
+    assert store.next_job().id == a1.id
+    store.start_job(a1.id)
+    job = store.wait_job(
+        a1.id, "LIMIT_WAIT", due + 10, reason="usage limit", next_prompt="p", timeout=True
+    )
+    assert (job.attempts, job.timeouts) == (1, 1)
+    assert store.limit_waits_due_now() == 1
+    assert store.next_job().id == a1.id
+
+
+def test_cancel_waiting_pauses_the_chain_and_clear_cancels_timers(store):
     _, (a1, a2) = store.add_chain("p", "run p 1-2", jobs(1, 2))
     store.start_job(a1.id)
-    store.set_pid(a1.id, 4321)
-    store.mark_session_started(a1.id)
-    (found,) = store.recover_interrupted()
-    assert (found.id, found.pid) == (a1.id, 4321)
-    job = store.job(a1.id)
-    assert (job.status, job.reason, job.pid, job.session_started) == (
-        "INTERRUPTED",
-        "bot restarted",
-        None,
-        1,
-    )
-    assert store.chain(a1.chain_id).status == "PAUSED"
-    assert store.next_job() is None
-    resumed = store.continue_chain(a1.chain_id, continue_prompt)
-    assert "was interrupted (bot restarted)" in resumed.next_prompt
-    assert store.recover_interrupted() == []
+    store.wait_job(a1.id, "RETRY_WAIT", store.now() + 60, reason="r", next_prompt="p")
+    job, chain = store.cancel_waiting(a1.id)
+    assert (job.status, job.cancel_reason, chain.status) == ("CANCELLED", "cancelled", "PAUSED")
+    with pytest.raises(ValueError):
+        store.cancel_waiting(a1.id)
+    _, (b1,) = store.add_chain("q", "run q 1", jobs(1))
+    store.start_job(b1.id)
+    store.wait_job(b1.id, "LIMIT_WAIT", store.now() + 60, reason="usage limit", next_prompt="p")
+    assert store.clear() == (2, 2)  # a2 and b1
+    assert store.job(b1.id).status == "CANCELLED"
+
+
+def test_outbox_keeps_order_maps_questions_and_caps_its_size(store):
+    _, (a1,) = store.add_chain("p", "run p 1", jobs(1))
+    store.outbox_add(["first", "second"])
+    store.outbox_add(["❓ part"], a1.id, 0)
+    assert store.outbox_size() == 3
+    first, second, question = store.outbox_entries()
+    assert [first.text, second.text, question.text] == ["first", "second", "❓ part"]
+    assert store.questions_sent(store.job(a1.id))  # queued counts as sent: no duplicate ❓
+    store.outbox_delivered(first.id, 10)
+    store.outbox_drop(second.id)
+    store.outbox_delivered(question.id, 12)
+    assert store.outbox_size() == 0
+    assert store.message_job(12)[0].id == a1.id and store.message_job(10) is None
+    store.outbox_add([str(n) for n in range(OUTBOX_MAX + 5)])
+    assert store.outbox_size() == OUTBOX_MAX
+    assert store.outbox_entries(1)[0].text == "5"  # the oldest were dropped
 
 
 def test_latest_status_and_open_job_per_task(store):
@@ -186,7 +267,7 @@ def test_kv_round_trip(store):
     assert store.get_kv("worker_hold") is None
 
 
-# --- outcome mapping ----------------------------------------------------------------------------
+# --- outcome mapping and retry policy (task 08) -------------------------------------------------
 
 
 def outcome(kind, result=None, **kw):
@@ -199,18 +280,76 @@ def outcome(kind, result=None, **kw):
         (outcome("result", TaskResult(status="DONE", summary="ok", commit="abc")), "DONE", None),
         (outcome("result", TaskResult(status="BLOCKED", summary="need x")), "BLOCKED", None),
         (outcome("cancelled"), "CANCELLED", None),
-        (outcome("transient", reason="API Error: Overloaded"), "FAILED", None),
-        (outcome("timeout", reason="timeout after 90 min"), "FAILED", None),
-        (outcome("usage_limit", reset_at=1_800_003_600), "FAILED", "usage limit, resets"),
+        (outcome("task_failure", reason="hit max turns 300"), "FAILED", None),
         (outcome("config_error", reason="auth", hold=True), "FAILED", "fix on the PC: auth"),
         (outcome("config_error", reason="unknown model x"), "FAILED", None),
     ],
 )
-def test_finish_from_maps_every_outcome(out, status, hold):
-    finish, held = finish_from(out, now=1_800_000_000)
+def test_finish_from_maps_every_final_outcome(out, status, hold):
+    finish, held = finish_from(out)
     assert finish.status == status
-    assert (held or "").startswith(hold or "") and bool(held) == bool(hold)
+    assert held == hold
     if status == "DONE":
         assert (finish.reason, finish.commit_hash) == (None, "abc")
     if status == "CANCELLED":
         assert finish.cancel_reason == "cancelled"
+
+
+NOW = 1_800_000_000
+POLICY = RetryPolicy()
+
+
+def a_job(store, attempts=0, timeouts=0):
+    _, (job,) = store.add_chain("p", "run p 1", jobs(1))
+    job.attempts, job.timeouts = attempts, timeouts
+    return job
+
+
+@pytest.mark.parametrize(("attempts", "delay"), [(0, 120), (1, 600), (2, 1800)])
+def test_transient_errors_back_off_2_10_30_minutes(store, attempts, delay):
+    plan = plan_outcome(outcome("transient", reason="boom"), a_job(store, attempts), POLICY, NOW)
+    assert (plan.action, plan.not_before, plan.reason) == ("retry", NOW + delay, "boom")
+
+
+def test_transient_error_after_the_last_retry_fails_with_its_class(store):
+    plan = plan_outcome(outcome("transient", reason="boom"), a_job(store, 3), POLICY, NOW)
+    assert plan.action == "finish" and plan.finish.status == "FAILED"
+    assert plan.finish.reason == "transient error, gave up after 3 retries: boom"
+
+
+def test_a_timeout_is_retried_once_then_fails(store):
+    timeout = outcome("timeout", reason="timeout after 90 min")
+    first = plan_outcome(timeout, a_job(store), POLICY, NOW)
+    assert (first.action, first.timeout, first.not_before) == ("retry", True, NOW + 120)
+    second = plan_outcome(timeout, a_job(store, attempts=1, timeouts=1), POLICY, NOW)
+    assert second.action == "finish"
+    assert second.finish.reason == "timeout after 90 min, again after a retry"
+
+
+@pytest.mark.parametrize("kind", ["task_failure", "config_error"])
+def test_task_and_config_errors_are_never_retried(store, kind):
+    assert plan_outcome(outcome(kind), a_job(store), POLICY, NOW).action == "finish"
+
+
+def test_usage_limit_waits_for_the_reset_plus_margin_or_probes(store):
+    known = plan_outcome(outcome("usage_limit", reset_at=NOW + 3600), a_job(store), POLICY, NOW)
+    assert (known.action, known.not_before, known.reset_known) == ("limit", NOW + 3720, True)
+    unknown = plan_outcome(outcome("usage_limit"), a_job(store), POLICY, NOW)
+    assert (unknown.not_before, unknown.reset_known) == (NOW + 1800, False)
+    stale = plan_outcome(outcome("usage_limit", reset_at=NOW - 600), a_job(store), POLICY, NOW)
+    assert (stale.not_before, stale.reset_known) == (NOW + 1800, False)
+    many = plan_outcome(outcome("usage_limit", reset_at=NOW), a_job(store, 3), POLICY, NOW)
+    assert many.action == "limit"  # a limit never uses up retries
+
+
+@pytest.mark.parametrize(
+    ("text", "seconds"), [("2,10,30", (120, 600, 1800)), ("0.5", (30,)), (" 1 , 2 ", (60, 120))]
+)
+def test_parse_minutes(text, seconds):
+    assert parse_minutes(text) == seconds
+
+
+@pytest.mark.parametrize("text", ["", "a", "0", "-1", "2,,3", "5000"])
+def test_parse_minutes_rejects_junk(text):
+    with pytest.raises(ValueError):
+        parse_minutes(text)
