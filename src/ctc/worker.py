@@ -19,10 +19,11 @@ import os
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ctc.answers import fresh_prompt, resume_prompt
+from ctc.approvals import Approvals
 from ctc.db import PAUSING, WAITING, Chain, Finish, Job, Store
 from ctc.notifier import (
     Notifier,
@@ -33,7 +34,7 @@ from ctc.notifier import (
 )
 from ctc.registry import Project
 from ctc.retry import ERROR_CLASS, Plan, RetryPolicy, finish_from, plan_outcome
-from ctc.runner import RunOutcome, RunSpec, describe_tool, run_task
+from ctc.runner import RunOutcome, RunSpec, TaskResult, describe_tool, run_task
 
 log = logging.getLogger("ctc.worker")
 
@@ -95,6 +96,14 @@ def continue_prompt(job: Job) -> str:
         f"CTC: the owner says continue task {job.task_no}."
         " Re-check what blocked you before retrying."
     )
+
+
+def stopped_outcome(outcome: RunOutcome, label: str) -> RunOutcome:
+    """The owner tapped Deny + stop: the run was interrupted; the job ends BLOCKED, so its chain
+    pauses (continue / skip as usual)."""
+    summary = f"stopped by you on Telegram after denying {label}"
+    result = TaskResult(status="BLOCKED", summary=summary, questions=[], commit=None, tests=None)
+    return replace(outcome, kind="result", result=result, reason=summary, hold=False)
 
 
 async def git_is_dirty(folder: Path) -> bool:
@@ -198,6 +207,8 @@ class Worker:
         idle_poll_s: float = IDLE_POLL_S,
         policy: RetryPolicy | None = None,
         git_dirty: DirtyCheck = git_is_dirty,
+        approvals: Approvals | None = None,
+        deny_rules: list[str] | None = None,
     ):
         self.store = store
         self.notifier = notifier
@@ -207,6 +218,8 @@ class Worker:
         self._idle_poll_s = idle_poll_s
         self.policy = policy or RetryPolicy()
         self._git_dirty = git_dirty
+        self.approvals = approvals
+        self._deny_rules = deny_rules  # None → the runner's defaults
         self._wake = asyncio.Event()
         self._background: set[asyncio.Task] = set()
         self.current: Current | None = None
@@ -339,6 +352,7 @@ class Worker:
         if answers := self.store.pending_answers(job.id):
             original = fresh_prompt(job, answers)
             prompt = resume_prompt(job, answers) if resume else original
+        extra = {} if self._deny_rules is None else {"disallowed_tools": list(self._deny_rules)}
         return RunSpec(
             project_dir=project.path,
             prompt=prompt,
@@ -352,6 +366,7 @@ class Worker:
             permission_mode=project.permission_mode,
             allowed_tools=list(project.allowed_tools),
             claude_bin=self._claude_bin,
+            **extra,
         )
 
     async def run_job(self, job: Job) -> None:
@@ -399,13 +414,23 @@ class Worker:
             elif kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
                 self._note_rate_limit(event["rate_limit_info"])
 
+        ticket = None
+        if self.approvals is not None:
+            ticket = self.approvals.open(job.id, job.project, job.task, spec.project_dir)
+            if ticket is not None:
+                spec.permission_tool = self.approvals.tool_for(ticket)
         try:
-            outcome = await self._run_task(
-                spec,
-                cancel=current.cancel,
-                on_event=on_event,
-                on_spawn=lambda pid: self.store.set_pid(job.id, pid),
-            )
+            try:
+                outcome = await self._run_task(
+                    spec,
+                    cancel=current.cancel,
+                    on_event=on_event,
+                    on_spawn=lambda pid: self.store.set_pid(job.id, pid),
+                )
+            finally:
+                stopped = self.approvals.close(ticket) if ticket is not None else None
+            if stopped and outcome.kind != "cancelled":
+                outcome = stopped_outcome(outcome, stopped)
         except asyncio.CancelledError:
             raise  # shutdown: the job stays RUNNING and is recovered at startup
         except Exception as exc:

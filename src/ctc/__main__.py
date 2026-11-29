@@ -34,6 +34,7 @@ def lock_instance(data_dir: Path) -> int | None:
     Without it a second bot would "recover" the first one's running job at startup and kill its
     claude process."""
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data_dir.chmod(0o700)  # holds the database and the permission socket
     fd = os.open(data_dir / LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -59,7 +60,9 @@ def run_bot(settings: Settings) -> int:
         log.info("ctc %s polling (messages sent while offline are dropped)", __version__)
         # drop_pending_updates: an old `run` must not start hours later, when the PC comes back.
         app.run_polling(
-            allowed_updates=["message"], drop_pending_updates=True, bootstrap_retries=-1
+            allowed_updates=["message", "callback_query"],
+            drop_pending_updates=True,
+            bootstrap_retries=-1,
         )
     except InvalidToken:
         print("Configuration error: Telegram rejected TELEGRAM_BOT_TOKEN.", file=sys.stderr)

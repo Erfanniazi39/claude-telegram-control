@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ValidationError
 
+from ctc.permissions import deny_rules, protected_paths
+
 log = logging.getLogger("ctc.runner")
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -83,6 +85,19 @@ RUN_RULES = (Path(__file__).parent / "run_rules.md").read_text(encoding="utf-8")
 # --- public types -------------------------------------------------------------------------------
 
 
+def default_deny_rules() -> list[str]:
+    """The hard deny rules for CTC's default folders (the worker passes the configured ones)."""
+    return deny_rules(protected_paths(Path("~/.local/share/ctc"), Path("~/.config/ctc/.env")))
+
+
+@dataclass(frozen=True)
+class PermissionTool:
+    """Task 10: the run asks the owner through this MCP tool instead of denying silently."""
+
+    mcp_config: str  # JSON for --mcp-config
+    tool: str  # for --permission-prompt-tool, e.g. mcp__ctc__approve
+
+
 @dataclass
 class RunSpec:
     project_dir: Path
@@ -99,6 +114,10 @@ class RunSpec:
     permission_mode: str = DEFAULT_PERMISSION_MODE
     max_turns: int = DEFAULT_MAX_TURNS
     allowed_tools: list[str] = field(default_factory=list)
+    # --disallowedTools: the hard deny list (§13); deny rules win over every allow rule.
+    disallowed_tools: list[str] = field(default_factory=default_deny_rules)
+    # None → --permission-prompts none: calls outside the allowlist are denied without asking.
+    permission_tool: PermissionTool | None = None
     extra_args: list[str] = field(default_factory=list)
     claude_bin: str | None = None  # None → $CLAUDE_BIN → "claude"
     kill_grace_s: float = DEFAULT_KILL_GRACE_S
@@ -181,13 +200,21 @@ def build_argv(spec: RunSpec, *, prompt: str, resume: bool) -> list[str]:
         spec.append_system_prompt,
         "--permission-mode",
         spec.permission_mode,
-        "--permission-prompts",
-        "none",
-        "--max-turns",
-        str(spec.max_turns),
     ]
+    if spec.permission_tool is not None:
+        argv += [
+            "--mcp-config",
+            spec.permission_tool.mcp_config,
+            "--permission-prompt-tool",
+            spec.permission_tool.tool,
+        ]
+    else:
+        argv += ["--permission-prompts", "none"]
+    argv += ["--max-turns", str(spec.max_turns)]
     if spec.allowed_tools:
         argv += ["--allowedTools", *spec.allowed_tools]
+    if spec.disallowed_tools:
+        argv += ["--disallowedTools", *spec.disallowed_tools]
     argv += ["--resume" if resume else "--session-id", spec.session_id]
     argv += spec.extra_args
     return argv
@@ -197,17 +224,32 @@ def format_argv_for_log(argv: list[str]) -> str:
     """Command line for logs: prompt truncated, long constants abbreviated, secrets redacted."""
     out: list[str] = []
     prev = None
+    rules: int | None = None  # counting the values after --disallowedTools (logged as a count)
     for arg in argv:
+        if rules is not None:
+            if not arg.startswith("-"):
+                rules += 1
+                continue
+            out.append(f"<{rules} deny rules>")
+            rules = None
+        if arg == "--disallowedTools":
+            out.append(arg)
+            rules, prev = 0, arg
+            continue
         if prev == "-p":
             shown = repr(_short(arg, 80))
         elif prev == "--json-schema":
             shown = "<RESULT_SCHEMA>"
         elif prev == "--append-system-prompt":
             shown = f"<RUN_RULES {len(arg)} chars>"
+        elif prev == "--mcp-config":  # holds the run's permission token
+            shown = "<MCP_CONFIG>"
         else:
             shown = arg
         out.append(redact(shown))
         prev = arg
+    if rules is not None:
+        out.append(f"<{rules} deny rules>")
     return " ".join(out)
 
 

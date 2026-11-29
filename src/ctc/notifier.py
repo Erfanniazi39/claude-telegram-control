@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from telegram import Bot, LinkPreviewOptions
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from ctc.runner import RunOutcome, redact
@@ -351,6 +351,38 @@ class Notifier:
                 return ids, False
         return ids, ok
 
+    async def send_buttons(self, text: str, rows: list[list[tuple[str, str]]]) -> int | None:
+        """One message with inline buttons, rows of (label, callback data). Not queued in the
+        outbox (a button tapped hours later is worse than none): returns None if it can't be
+        sent now. Text beyond one message is cut."""
+        chunks = split_message(self.redactor(text))
+        chunk = chunks[0] if chunks else "…"
+        if len(chunks) > 1:
+            chunk += "\n…"
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(label, callback_data=data) for label, data in row]
+                for row in rows
+            ]
+        )
+        message_id, _ = await self._send_chunk(chunk, reply_markup=markup)
+        return message_id
+
+    async def edit(self, message_id: int, text: str) -> bool:
+        """Replace a message's text; its inline buttons go away. Never raises."""
+        chunks = split_message(self.redactor(text))
+        try:
+            await self._bot.edit_message_text(
+                text=chunks[0] if chunks else "…",
+                chat_id=self._chat_id,
+                message_id=message_id,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramError as exc:
+            log.warning("edit failed: %s", type(exc).__name__)
+            return False
+        return True
+
     def _queue(self, chunks: list[str], track: tuple[int, int] | None) -> None:
         assert self._outbox is not None
         job_id, round_ = track if track else (None, None)
@@ -409,15 +441,19 @@ class Notifier:
 
     # --- one message part -----------------------------------------------------------------------
 
-    async def _send_chunk(self, chunk: str) -> tuple[int | None, bool]:
+    async def _send_chunk(
+        self, chunk: str, reply_markup: InlineKeyboardMarkup | None = None
+    ) -> tuple[int | None, bool]:
         """(message id or None, whether a later try could work)."""
         timed_out = False
+        extra = {"reply_markup": reply_markup} if reply_markup is not None else {}
         for attempt in range(1, SEND_ATTEMPTS + 1):
             try:
                 sent = await self._bot.send_message(
                     chat_id=self._chat_id,
                     text=chunk,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    **extra,
                 )
                 return getattr(sent, "message_id", 0), False  # None only from test doubles
             except RetryAfter as exc:

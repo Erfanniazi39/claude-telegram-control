@@ -15,10 +15,11 @@ from dataclasses import dataclass
 
 import httpx
 from telegram import Update
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     ContextTypes,
     MessageHandler,
     TypeHandler,
@@ -27,9 +28,11 @@ from telegram.ext import (
 from telegram.request import BaseRequest, HTTPXRequest
 
 from ctc.answers import parse_answers, question_message, questions_of, unanswered
-from ctc.config import Settings
+from ctc.approvals import CALLBACK_PREFIX, SOCKET_FILE, Approvals
+from ctc.config import Settings, env_file_path
 from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
 from ctc.notifier import Notifier, Redactor, format_clock, format_duration, task_label
+from ctc.permissions import deny_rules, protected_paths
 from ctc.registry import (
     Project,
     ProjectsError,
@@ -195,6 +198,18 @@ class CtcBot:
         self.settings = settings
         self.notifier = notifier
         self.store = store
+        protected = protected_paths(settings.ctc_data_dir, env_file_path())
+        timeout_s = settings.ctc_permission_timeout_minutes * 60
+        self.approvals: Approvals | None = (
+            Approvals(
+                settings.ctc_data_dir / SOCKET_FILE,
+                notifier,
+                timeout_s=timeout_s,
+                protected=protected,
+            )
+            if timeout_s > 0
+            else None
+        )
         self.worker = Worker(
             store,
             notifier,
@@ -202,6 +217,8 @@ class CtcBot:
             run=run,
             claude_bin=settings.claude_bin,
             policy=RetryPolicy.from_settings(settings),
+            approvals=self.approvals,
+            deny_rules=deny_rules(protected),
         )
         self._ignored = 0
         self._ignored_logged_at: float | None = None
@@ -211,6 +228,7 @@ class CtcBot:
         app.add_handler(TypeHandler(Update, self.guard), group=-1)
         # New messages only: editing an old `run` message must not run it again.
         app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, self.on_message))
+        app.add_handler(CallbackQueryHandler(self.on_callback, pattern=rf"^{CALLBACK_PREFIX}:"))
         app.add_error_handler(self.on_error)
 
     # --- lifecycle ------------------------------------------------------------------------------
@@ -225,6 +243,9 @@ class CtcBot:
         if queued:
             parts.append(f"{queued} queued")
         text = "🟢 CTC online" + (f" — {', '.join(parts)}" if parts else "")
+        if self.approvals is not None and (problem := await self.approvals.start()):
+            log.error("permission buttons off: %s", problem)
+            text += f"\n⚠️ Permission buttons are off ({problem}); such calls are denied."
         later = self.worker.held or self.worker.limit_pause
         for item in recovered:
             job = item.job
@@ -273,6 +294,8 @@ class CtcBot:
         grace = current.spec.kill_grace_s if current else 0.0
         if not await self.worker.stop(grace + SHUTDOWN_MARGIN_S):
             log.error("run did not stop in time")
+        if self.approvals is not None:
+            await self.approvals.stop()
         await self.notifier.stop()
         with contextlib.suppress(Exception):
             self.store.close()
@@ -370,6 +393,19 @@ class CtcBot:
         if command.error == _UNKNOWN:
             return _UNKNOWN + self._answer_tip()
         return command.error
+
+    async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A tap on a 🔐 button. The guard already dropped anyone but the owner."""
+        query = update.callback_query
+        if query is None:
+            return
+        parts = (query.data or "").split(":")
+        toast = "This request is no longer open."
+        if self.approvals is not None and len(parts) == 3:
+            message_id = query.message.message_id if query.message else None
+            toast = self.approvals.decide(parts[1], parts[2], message_id)
+        with contextlib.suppress(TelegramError):
+            await query.answer(toast)
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Not the update itself: its repr contains the message text.
@@ -747,6 +783,9 @@ class CtcBot:
             lines = [line]
             if current.last_tool:
                 lines.append(f"Last tool: {current.last_tool}")
+            if self.approvals is not None:
+                for label in self.approvals.waiting(current.job.id):
+                    lines.append(f"🔐 Waiting for your tap: {label}")
         lines.extend(self._timer_lines())
         waiting = self.store.waiting_jobs()
         if waiting:

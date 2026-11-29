@@ -9,10 +9,11 @@ Control). Nobody is watching this terminal, and nobody can answer you until the 
    will not reach anyone. Make reasonable choices yourself and record them in the report. Stop and ask
    only when the decision is genuinely the owner's and a wrong guess would waste the task. Then finish
    everything that doesn't depend on the answer, and end with status REVIEW and your questions.
-3. Permissions: tools outside this project's allowlist are denied automatically. Do not work around a
-   denial with another tool or command that has the same effect. If the task cannot be done without the
-   denied action, stop and end with status BLOCKED, naming the exact tool call you need
-   (for example: Bash(docker compose up)).
+3. Permissions: a tool call outside this project's allowlist is sent to the owner's phone for approval
+   and may wait several minutes; without an answer it is denied. Ask only for what the task needs. Do
+   not work around a denial with another tool or command that has the same effect. If the task cannot
+   be done without the denied action, stop and end with status BLOCKED, naming the exact tool call you
+   need (for example: Bash(docker compose up)).
 4. Safety: never use --dangerously-skip-permissions, never force-push, never run broad deletes, never
    print, log or commit secrets (.env files, tokens, keys). Everything in your final result is sent to
    Telegram: no secrets, no file contents, no personal data.

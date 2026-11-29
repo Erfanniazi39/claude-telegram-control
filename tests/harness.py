@@ -26,6 +26,9 @@ class FakeRequest(BaseRequest):
         self.fail_sends = False
         self.down = False  # Telegram unreachable: every request fails with a network error
         self.count = 0  # message ids stay unique when a test clears `sent`
+        self.markups: dict[int, dict] = {}  # message id → inline keyboard
+        self.edits: list[tuple[int, str]] = []  # (message id, new text)
+        self.toasts: list[str] = []  # answerCallbackQuery texts
 
     @property
     def read_timeout(self):
@@ -50,7 +53,19 @@ class FakeRequest(BaseRequest):
             self.sent.append(params["text"])
             chat = {"id": OWNER, "type": "private"}
             self.count += 1
+            if "reply_markup" in params:
+                markup = params["reply_markup"]
+                self.markups[self.count] = json.loads(markup) if isinstance(markup, str) else markup
             result = {"message_id": self.count, "date": 0, "chat": chat, "text": "x"}
+        elif url.endswith("/editMessageText"):
+            params = request_data.parameters
+            assert params["chat_id"] == OWNER and "reply_markup" not in params
+            self.edits.append((params["message_id"], params["text"]))
+            chat = {"id": OWNER, "type": "private"}
+            result = {"message_id": params["message_id"], "date": 0, "chat": chat, "text": "x"}
+        elif url.endswith("/answerCallbackQuery"):
+            self.toasts.append(request_data.parameters.get("text", ""))
+            result = True
         else:
             raise AssertionError(f"unexpected request {url.rsplit('/', 1)[-1]}")
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -99,6 +114,42 @@ class Harness:
             }
         update = Update.de_json({"update_id": self.update_id, key: message}, self.app.bot)
         await self.app.process_update(update)
+
+    async def press(
+        self, data: str, message_id: int, *, user=OWNER, chat=None, chat_type="private"
+    ) -> None:
+        """Tap an inline button (a callback query) on message `message_id`."""
+        self.update_id += 1
+        query = {
+            "id": f"cb{self.update_id}",
+            "from": {"id": user, "is_bot": False, "first_name": "u"},
+            "chat_instance": "ci",
+            "data": data,
+            "message": {
+                "message_id": message_id,
+                "date": 0,
+                "chat": {"id": chat or user, "type": chat_type},
+                "text": "x",
+            },
+        }
+        update = Update.de_json(
+            {"update_id": self.update_id, "callback_query": query}, self.app.bot
+        )
+        await self.app.process_update(update)
+
+    async def permission_request(self, timeout: float = 20) -> tuple[int, str, dict[str, str]]:
+        """Wait for a 🔐 message with buttons: (message id, text, {button label: data})."""
+
+        async def wait():
+            while not self.request.markups:
+                await asyncio.sleep(0.01)
+            message_id = max(self.request.markups)
+            rows = self.request.markups[message_id]["inline_keyboard"]
+            buttons = {b["text"]: b["callback_data"] for row in rows for b in row}
+            offset = self.request.count - message_id
+            return message_id, self.sent[len(self.sent) - 1 - offset], buttons
+
+        return await asyncio.wait_for(wait(), timeout)
 
     def _idle(self) -> bool:
         worker = self.bot.worker
@@ -186,19 +237,20 @@ async def make_harness(tmp_path, monkeypatch):
     wrapper.chmod(0o755)
 
     async def make(
-        *, start: bool = True, keep_hello: bool = False, clock=None, **kwargs
+        *, start: bool = True, keep_hello: bool = False, clock=None, settings=None, **kwargs
     ) -> Harness:
+        fields = {"ctc_data_dir": tmp_path / "data", **(settings or {})}
         settings = Settings(
             _env_file=None,
             telegram_bot_token=TOKEN,
             allowed_user_id=OWNER,
             ctc_projects_file=projects,
-            ctc_data_dir=tmp_path / "data",
             claude_bin=str(wrapper),
+            **fields,
         )
         request = FakeRequest()
         if clock is not None:
-            kwargs["store"] = Store(tmp_path / "data" / DB_FILE, clock=clock)
+            kwargs["store"] = Store(settings.ctc_data_dir / DB_FILE, clock=clock)
         app, bot = build_application(settings, Redactor(TOKEN, OWNER), request=request, **kwargs)
         bot.notifier._sleep = no_sleep  # send retries while Telegram is down
         await app.initialize()
@@ -213,6 +265,8 @@ async def make_harness(tmp_path, monkeypatch):
     yield make
     for bot in bots:
         await bot.worker.stop(15)
+        if bot.approvals is not None:
+            await bot.approvals.stop()
         await bot.notifier.stop()
         try:
             bot.store.close()

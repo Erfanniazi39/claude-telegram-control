@@ -61,6 +61,7 @@ cp projects.example.yaml ~/.config/ctc/projects.yaml
 | `CLAUDE_BIN` | no | `claude` |
 | `CTC_RETRY_BACKOFF_MINUTES` | no | `2,10,30` (waits before each retry; three values = three retries) |
 | `CTC_LIMIT_PROBE_MINUTES` | no | `30` (usage limit with an unknown reset time: try again this often) |
+| `CTC_PERMISSION_TIMEOUT_MINUTES` | no | `15` (a 🔐 permission request with no tap is denied after this; `0` = no buttons, such calls are denied) |
 
 ## Run
 

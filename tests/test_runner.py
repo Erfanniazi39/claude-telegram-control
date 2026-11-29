@@ -381,3 +381,27 @@ async def test_on_spawn_gets_the_process_group_id(make_spec, scenario):
     pids: list[int] = []
     out = await run_task(make_spec(), on_spawn=pids.append)
     assert out.kind == "result" and len(pids) == 1 and pids[0] > 1
+
+
+def test_argv_with_permission_tool_and_deny_rules(make_spec):
+    tool = runner.PermissionTool(
+        mcp_config='{"mcpServers":{"ctc":{"env":{"T":"tok"}}}}', tool="mcp__ctc__approve"
+    )
+    spec = make_spec()
+    spec.permission_tool = tool
+    spec.disallowed_tools = ["Read(**/.env)", "Bash(git push --force*)"]
+    argv = build_argv(spec, prompt="hi", resume=False)
+    assert "--permission-prompts" not in argv
+    assert argv[argv.index("--mcp-config") + 1] == tool.mcp_config
+    assert argv[argv.index("--permission-prompt-tool") + 1] == "mcp__ctc__approve"
+    i = argv.index("--disallowedTools")
+    assert argv[i + 1 : i + 3] == spec.disallowed_tools and argv[i + 3] == "--session-id"
+    line = format_argv_for_log(argv)
+    assert "tok" not in line and "<MCP_CONFIG>" in line
+    assert "--disallowedTools <2 deny rules> --session-id" in line
+
+
+def test_default_spec_carries_the_hard_deny_rules(make_spec):
+    argv = build_argv(make_spec(), prompt="hi", resume=False)
+    rules = argv[argv.index("--disallowedTools") + 1 :]
+    assert "Read(~/.ssh/**)" in rules and "Read(**/.env)" in rules

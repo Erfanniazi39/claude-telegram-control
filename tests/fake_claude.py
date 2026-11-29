@@ -8,6 +8,9 @@ Selected with CLAUDE_BIN (through a small wrapper script, see tests/test_runner.
   -p prompt wins (e.g. {"task 02": "review"}), so one chain can mix outcomes.
 - FAKE_CLAUDE_GATE: file path for the "gate" scenario: it runs until the file exists, then DONE.
 - FAKE_CLAUDE_LOG: file; each call appends {"argv": [...], "env_keys": [...]}.
+- FAKE_CLAUDE_PERMISSION: JSON {"tool_name": ..., "input": {...}} for the "permission" scenario,
+  which acts as an MCP client like the real CLI: it starts the server from --mcp-config, calls the
+  --permission-prompt-tool and finishes DONE (allowed), BLOCKED (denied) or aborted (interrupt).
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -108,6 +112,49 @@ def ok(status: str, questions: list[str] | None = None, summary: str = "All good
         "commit": "abc1234" if status == "DONE" else None,
         "tests": "3 passed, 0 failed",
     }
+
+
+def ask_permission(argv: list[str], tool_name: str, tool_input: dict) -> dict:
+    """What the real CLI does for a call its rules don't decide (verified contract)."""
+    tool = arg(argv, "--permission-prompt-tool")
+    if tool is None:  # --permission-prompts none: denied without asking
+        return {"behavior": "deny", "message": "denied automatically"}
+    _, server_name, tool_short = tool.split("__", 2)
+    spec = json.loads(arg(argv, "--mcp-config") or "{}")["mcpServers"][server_name]
+    proc = subprocess.Popen(
+        [spec["command"], *spec.get("args", [])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        env={**os.environ, **spec.get("env", {})},
+    )
+
+    def rpc(msg: dict) -> None:
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
+        proc.stdin.flush()
+
+    def response(msg_id: int) -> dict:
+        while line := proc.stdout.readline():
+            msg = json.loads(line)
+            if msg.get("id") == msg_id:
+                return msg
+        raise RuntimeError("permission server closed")
+
+    rpc({"id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+    response(0)
+    rpc({"method": "notifications/initialized"})
+    args = {"tool_name": tool_name, "input": tool_input, "tool_use_id": "toolu_perm"}
+    meta = {"progressToken": 1}
+    rpc(
+        {
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_short, "arguments": args, "_meta": meta},
+        }
+    )
+    reply = response(1)
+    proc.stdin.close()
+    proc.wait(10)
+    return json.loads(reply["result"]["content"][0]["text"])
 
 
 def main() -> int:
@@ -247,6 +294,34 @@ def main() -> int:
         return 1
     elif scenario == "no_result":
         return 0
+    elif scenario == "permission":
+        request = json.loads(
+            os.environ.get("FAKE_CLAUDE_PERMISSION")
+            or '{"tool_name": "Bash", "input": {"command": "docker compose up"}}'
+        )
+        tool_use(request["tool_name"], request["input"])
+        decision = ask_permission(argv, request["tool_name"], request["input"])
+        denial = {
+            "tool_name": request["tool_name"],
+            "tool_use_id": "toolu_perm",
+            "tool_input": request["input"],
+        }
+        if decision["behavior"] == "allow":
+            assert decision["updatedInput"] == request["input"]
+            structured(argv, ok("DONE", summary="Allowed and ran it."))
+        elif decision.get("interrupt"):
+            result(
+                argv,
+                subtype="error_during_execution",
+                is_error=True,
+                result=None,
+                terminal_reason="aborted_tools",
+                permission_denials=[denial],
+            )
+            return 1
+        else:
+            summary = "Denied: " + decision["message"][:120]
+            structured(argv, ok("BLOCKED", summary=summary), permission_denials=[denial])
     elif scenario == "big_line":
         tool_use("Write", {"file_path": "x.txt", "content": "y" * 300_000})
         structured(argv, ok("DONE"))

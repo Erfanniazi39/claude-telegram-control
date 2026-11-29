@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     ctc_retry_backoff_minutes: str = DEFAULT_BACKOFF_MINUTES
     # Usage limit with an unknown reset time: try the waiting job again this often.
     ctc_limit_probe_minutes: float = Field(default=30, ge=1, le=24 * 60)
+    # Task 10: how long a 🔐 permission request waits for a tap before it is denied; 0 = no
+    # buttons (calls outside the allowlist are then denied without asking).
+    ctc_permission_timeout_minutes: float = Field(default=15, ge=0, le=12 * 60)
 
     @field_validator("ctc_data_dir", "ctc_projects_file")
     @classmethod

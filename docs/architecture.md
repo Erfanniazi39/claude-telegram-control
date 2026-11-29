@@ -44,6 +44,9 @@ All live in `src/ctc/`. One asyncio event loop; the runner uses `asyncio.create_
 | `notifier.py` | 04/06 | Message formats (§9), splitting, redaction and sending. |
 | `answers.py` | 07 | Questions list, answer parsing, building resume prompts. |
 | `retry.py` | 08 | Backoff and limit-wait policy (§7): `RetryPolicy`, `plan_outcome()` → finish / retry / limit. |
+| `permissions.py` | 10 | Hard deny list (`--disallowedTools` rules + `hard_deny()`), the safe view of a tool request (§13). |
+| `permission_mcp.py` | 10 | The permission tool: a stdio MCP server per run, forwards requests over the Unix socket (§13). |
+| `approvals.py` | 10 | Bot side: the socket, per-run tokens, the 🔐 buttons, timeouts (§13). |
 
 Dependency direction: `bot → worker → runner`, `worker → db`, `worker → notifier → bot (send)`.
 The runner knows nothing about Telegram or SQLite so it can be tested alone with a fake `claude` script.
@@ -161,9 +164,11 @@ claude -p "<prompt>"
   --json-schema '<RESULT_SCHEMA>'     # §5
   --append-system-prompt '<RUN_RULES>'  # §6
   --permission-mode <project.permission_mode, default acceptEdits>   # §11
-  --permission-prompts none           # until task 10 replaces it with --permission-prompt-tool
+  --mcp-config '<ctc server>' --permission-prompt-tool mcp__ctc__approve   # §13 (task 10)
+      # or, with the buttons off: --permission-prompts none
   --max-turns <project.max_turns, default 300>
   [--allowedTools <project.allowed_tools…>]
+  --disallowedTools <hard deny rules…>   # §13, every run
   --session-id <uuid>   |   --resume <uuid>
 ```
 
@@ -273,10 +278,11 @@ Control). Nobody is watching this terminal, and nobody can answer you until the 
    will not reach anyone. Make reasonable choices yourself and record them in the report. Stop and ask
    only when the decision is genuinely the owner's and a wrong guess would waste the task. Then finish
    everything that doesn't depend on the answer, and end with status REVIEW and your questions.
-3. Permissions: tools outside this project's allowlist are denied automatically. Do not work around a
-   denial with another tool or command that has the same effect. If the task cannot be done without the
-   denied action, stop and end with status BLOCKED, naming the exact tool call you need
-   (for example: Bash(docker compose up)).
+3. Permissions: a tool call outside this project's allowlist is sent to the owner's phone for approval
+   and may wait several minutes; without an answer it is denied. Ask only for what the task needs. Do
+   not work around a denial with another tool or command that has the same effect. If the task cannot
+   be done without the denied action, stop and end with status BLOCKED, naming the exact tool call you
+   need (for example: Bash(docker compose up)).
 4. Safety: never use --dangerously-skip-permissions, never force-push, never run broad deletes, never
    print, log or commit secrets (.env files, tokens, keys). Everything in your final result is sent to
    Telegram: no secrets, no file contents, no personal data.
@@ -536,7 +542,7 @@ open job (queued, running or in a paused chain) it says so instead of queueing i
 - Late message from the outbox: `🕓 from 14:02: <original text>`
 - Usage warning (new): `⚠️ Usage: 7-day window at 76%, resets Tue 11:30`
 - Denials (new, appended to any outcome): `🔐 denied: Bash(docker compose up)`
-- Permission request (P4, task 10): `🔐 nba · Task 08 wants to run: Bash(docker compose up)` + [Allow once] [Deny] [Deny + stop]
+- Permission request (task 10, §13): `🔐 nba · Task 08 wants to run:` + tool name + command/input + `No answer in 15 min = deny.` + [✅ Allow once] [❌ Deny] [⛔ Deny + stop]; after the decision the buttons go and a line like `→ ✅ Allowed once` is added
 - Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued` + one line per recovered job (§7.3)
 - Chain hints (task 06), appended to outcomes: `Chain 4 paused, 2 more waiting. Send: continue 4 · or clear`,
   `🏁 Chain 4 done: 3/3 tasks.`; ▶️ shows `chain 4 (2/3)` for chains of more than one task
@@ -597,6 +603,9 @@ in `manual` mode even the `Write` tool is denied without a rule; `acceptEdits` a
 filesystem commands like `mkdir` inside the working directory, but still denies other Bash commands,
 network tools and MCP tools that aren't allowlisted.
 
+Since task 10 a call outside the allowlist asks the owner on Telegram instead of being denied (§13);
+the hard deny list is never asked about.
+
 Verified needs for a typical project's allowlist: its tracker's MCP server (e.g. `mcp__proactive`; MCP
 tools are denied in `-p` unless allowed), git commands including `git commit` / `git push`, and the test
 and lint commands (e.g. `Bash(uv run *)`). Read-only commands (`ls`, `uname`, …) need no rule. Task 12's
@@ -617,4 +626,87 @@ onboarding template ships a starter allowlist. CTC never passes `bypassPermissio
 
 Later decisions that changed this design (full text in the Decisions Log): D35 a job waiting to be retried
 blocks the queue; D36 the usage-limit probe is the waiting job itself; D37 restart recovery and timeouts;
-D38 the outbox (all task 08).
+D38 the outbox (all task 08); D40–D44 permission requests on the phone (task 10, §13).
+
+## 13. Permission requests on the phone (task 10)
+
+A tool call that no rule allows or denies asks the owner on Telegram instead of failing the task.
+
+```
+claude -p … --mcp-config '{"mcpServers":{"ctc":{…}}}' --permission-prompt-tool mcp__ctc__approve
+   │  a tool call outside the allowlist
+   ▼
+permission_mcp.py   stdio MCP server, one per run: python -I -m ctc.permission_mcp
+   │  on the hard deny list → deny now, nobody is asked
+   │  else one JSON line over $CTC_DATA_DIR/permission.sock (0600, folder 0700; no network)
+   ▼
+approvals.py        run token → job; 🔐 message with [✅ Allow once] [❌ Deny] [⛔ Deny + stop]
+   │  a tap by the owner · the timeout · the run ending
+   ▼
+allow / deny back to the CLI
+```
+
+### Tool contract (verified on Claude Code 2.1.332, 2026-11-29)
+
+- Input: `{"tool_name": "Bash", "input": {…}, "tool_use_id": "toolu_…"}`; `_meta.progressToken` comes
+  with the call. Recorded messages: `tests/fixtures/permission_mcp_recorded.jsonl`.
+- Result: one text content block holding JSON. `{"behavior": "allow", "updatedInput": {…}}` runs the
+  call (`updatedInput` may be left out; CTC always sends the input the owner saw).
+  `{"behavior": "deny", "message": "…"}` denies it: the model reads the message and the call is listed
+  in `permission_denials`. With `"interrupt": true` the run ends (`is_error: true`,
+  `terminal_reason: "aborted_tools"`, exit 1).
+- Order: deny rules, then allow rules and the permission mode, then the tool. So the tool only sees calls
+  outside the allowlist; with `acceptEdits`, file edits and reads inside the project never reach it.
+- A tool call that sends nothing for the CLI's MCP idle timeout is aborted as an **error** (the model then
+  retries the call). The probe with `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=15000` aborted after 30 s; with
+  `notifications/progress` every 5 s a 40 s wait worked. The tool sends progress every 15 s.
+- The CLI first sends `server/discover`; the tool answers JSON-RPC `-32601` and the CLI goes on with
+  `initialize`.
+
+### Buttons and outcomes
+
+| Event | Answer to the CLI | Message edit | Job |
+|---|---|---|---|
+| ✅ Allow once | allow, this one call | `→ ✅ Allowed once` | runs on |
+| ❌ Deny | deny; "don't work around it; go on without it or end BLOCKED naming the call" | `→ ❌ Denied` | the model decides (usually BLOCKED) |
+| ⛔ Deny + stop | deny + `interrupt` | `→ ⛔ Denied, task stopped` | BLOCKED `stopped by you on Telegram after denying …`; the chain pauses (`continue` / `skip`) |
+| No tap in time (`CTC_PERMISSION_TIMEOUT_MINUTES`, default 15) | deny | `→ ⌛ No answer in 15 min, denied` | the model decides |
+| Run ends first (cancel, timeout, crash, abort) | deny | `→ The run ended before an answer` | – |
+| Telegram unreachable | deny at once (requests are not queued in the outbox) | – | the model decides |
+
+Nothing is remembered: every request is asked again (no "allow always" in v1, D43). `status` shows
+`🔐 Waiting for your tap: Bash(…)`. The job's wall-clock timeout keeps running while it waits.
+`CTC_PERMISSION_TIMEOUT_MINUTES=0` turns the buttons off (`--permission-prompts none`, as before), and so
+does a socket path over 107 bytes (the 🟢 message says so).
+
+The view on the phone: the tool name, then the command (Bash) or the path/URL plus the other fields as
+compact JSON, cut at 700 / 300 characters with the full length shown, bidi/zero-width/control characters
+replaced by `�`, then redacted like every other message. Bash calls also show the model's `description`
+as `Why:`.
+
+### Hard deny list (never asked)
+
+Two layers, so neither a tap nor a project's allowlist can open these (deny rules win over allow rules):
+
+| What | `--disallowedTools` rule on every run | Check in the tool (and again in the bot) |
+|---|---|---|
+| `~/.ssh`, `~/.config/ctc`, `$CTC_DATA_DIR`, the env file | `Read(<path>/**)`, `Edit(<path>/**)` | any path that resolves there (symlinks too), in file tools and in Bash words |
+| `.env` files | `Read(**/.env)`, `Read(**/.env.*)`; these also stop `cat .env` / `head .env` (verified) | a `.env` / `.env.*` name in file tools and in Bash words |
+| Force-push | `Bash(git push --force*)`, `Bash(git push -f*)`, `… * --force*`, `… * -f*`, `… +*` | `git push` with `--force*`, `f` in a short-flag cluster, or a `+refspec`, also after `cd`, `VAR=`, `sudo` |
+| `rm -r` outside the project | – | a recursive `rm` whose target resolves outside the project (after `cd`), is the project itself, or can't be resolved (`$VAR`) |
+| The permission tool itself | – | `mcp__ctc__*` |
+
+Limits: the Bash check is best effort (`grep -r key ~` reads `~/.ssh` without naming it). A command the
+allowlist already approves never reaches the tool, so a broad allow rule (`Bash(rm:*)`) skips the `rm`
+check; the deny rules still apply. `.env.example` is blocked too.
+
+### Threat model
+
+| Threat | What stops it | What is left |
+|---|---|---|
+| **Stolen phone or Telegram account** | Only `ALLOWED_USER_ID` in its private chat is obeyed (D6), so the thief needs the owner's account. A tap allows one call, never more. The hard deny list holds whatever is tapped: no keys, no `.env`, no CTC token or database, no force-push, no deletes outside the project. | The thief can approve other single calls for running tasks and start tasks. Response: end the other sessions in Telegram, stop the bot (`systemctl --user stop ctc`). Use Telegram's two-step verification. |
+| **Spoofed callbacks** | The guard drops updates from anyone else and from groups, before any handler. Telegram delivers callback data only from buttons the bot sent. The data is a random 96-bit request id plus an action; it works only while that request is open and only on its own message. Anything else gets "This request is no longer open." | – |
+| **Prompt injection from repo content asking for permissions** | The owner sees the exact command, cleaned of characters that disguise text, with its full length; the model's reason is shown separately as `Why:`. The hard deny list can't be tapped open. Allow is once only. Run rule 3 says to ask only for what the task needs. | A convincing request can still fool the owner. Judge the command, not the reason; use ⛔ Deny + stop when in doubt. |
+| **Other local users and processes** | No network listener. The socket is 0600 inside a 0700 folder. Each run has a random token, revoked when the run ends; requests with another token are denied without asking. | Processes of the same user (including a task's allowed commands) can read the token from the `claude` command line and send requests. Those only reach the owner's phone, and allowing one permits nothing, because no real tool call waits on it. Same-user code is trusted by design. |
+| **Repo code inside the permission tool** | It runs as `python -I`: the project folder (its cwd) is not on `sys.path`, `PYTHON*` variables are ignored. | – |
+| **Bot or Telegram down** | Every failure path is a deny: no socket, a bad reply, no message sent, no answer in time. | – |

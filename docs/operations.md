@@ -50,6 +50,7 @@ Logs are redacted: the bot token, your user id and token-shaped strings never ap
 | Projects | `~/.config/ctc/projects.yaml`, re-read on every command |
 | Queue, chains, answers, outbox, audit events | `~/.local/share/ctc/ctc.db` (+ `-wal`, `-shm`), mode 0600 |
 | One-bot lock | `~/.local/share/ctc/ctc.lock` (leave it; the lock ends with the process) |
+| Permission socket | `~/.local/share/ctc/permission.sock` (0600; the folder is kept 0700; recreated at start) |
 | Claude sessions | `~/.claude/projects/` (Claude Code's own) |
 | Work done by tasks | each project's git repository and tracker |
 
@@ -68,6 +69,7 @@ Start with `status` and `queue` in Telegram.
 | Chain paused on ❓ | `answer <project> <N>: …`, or `skip <project> <N>` |
 | Chain paused on ⛔ | `continue <chain>` to re-run, `skip <project> <N>`, or `clear` |
 | Waiting jobs you no longer want | `clear` |
+| A 🔐 request waits (`status` shows it) | tap a button; without a tap it is denied after `CTC_PERMISSION_TIMEOUT_MINUTES` |
 | The bot does not answer | `systemctl --user status ctc`, read the log, `systemctl --user restart ctc` |
 
 After a cancelled or failed task, look at the project (`git status`, `git log`): CTC never
