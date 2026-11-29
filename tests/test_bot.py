@@ -778,6 +778,17 @@ async def test_review_answer_done_and_the_chain_continues(make_harness, monkeypa
     assert harness.bot.store.pending_answers(review_job(harness).id) == {}
 
 
+async def test_plain_text_while_a_question_waits_gets_a_hint(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    await harness.say("purple")
+    assert harness.sent[-1].endswith("or send: answer demo 2: <text>")
+    assert harness.statuses()[1] == "REVIEW"
+    await harness.say("skip demo 2")
+    await harness.settle()
+    await harness.say("purple")
+    assert harness.sent[-1] == "Unknown command. Send help."
+
+
 async def test_partial_answers_wait_for_the_rest(make_harness, monkeypatch):
     harness = await to_review(make_harness, monkeypatch)
     await harness.say("answer demo 2: no idea")

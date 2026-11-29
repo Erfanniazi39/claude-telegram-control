@@ -65,6 +65,8 @@ skip <project> <N> — leave a paused task and go on with its chain
 projects — registered projects and their task counts
 tasks <project> — a project's task table"""
 
+_UNKNOWN = "Unknown command. Send help."
+
 # --- command parsing ----------------------------------------------------------------------------
 
 
@@ -117,7 +119,7 @@ def parse_tasks(text: str) -> tuple[int, ...] | str:
 
 def parse_command(text: str) -> Command:
     words = text.split()
-    unknown = Command("error", error="Unknown command. Send help.")
+    unknown = Command("error", error=_UNKNOWN)
     if not words:
         return unknown
     verb = words[0].lower()
@@ -325,6 +327,8 @@ class CtcBot:
             return self.answer(command.project, command.tasks[0], command.body)
         if name == "skip":
             return self.skip(command.project, command.tasks[0])
+        if command.error == _UNKNOWN:
+            return _UNKNOWN + self._answer_tip()
         return command.error
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -565,6 +569,17 @@ class CtcBot:
         if self.worker.current is not None:
             return f"📝 Answers saved. {label} resumes after {self.worker.current.label}."
         return None
+
+    def _answer_tip(self) -> str:
+        """For plain text sent while a question waits: it was probably meant as the answer."""
+        jobs = self.store.review_jobs()
+        if not jobs:
+            return ""
+        job = jobs[0]
+        return (
+            "\nTo answer a question, reply to its ❓ message or send:"
+            f" answer {job.project} {job.task}: <text>"
+        )
 
     def skip(self, name: str, task: int) -> str:
         project = self._project_name(name)
