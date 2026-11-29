@@ -5,8 +5,8 @@ tasks headless (`claude -p`) in any registered project, with each task's model a
 reports the result back to Telegram.
 
 > **Status: early development.** The bot queues tasks and chains across projects in SQLite and runs
-> them one at a time, with the model and effort from each project's task table. There is no way yet
-> to answer a task's questions from Telegram, and no automatic retry after errors or usage limits.
+> them one at a time, with the model and effort from each project's task table. A task's questions can be
+> answered from Telegram. There is no automatic retry after errors or usage limits yet.
 
 ## Why
 
@@ -77,6 +77,9 @@ In your private chat with the bot (plain text or `/slash`):
 | `tasks <project>` | The task table: number, title, model and effort |
 | `run <project> <N>` | Queue `claude -p "run task NN"` in that project's folder |
 | `run <project> N-M` · `N,M,K` | Queue a chain; it pauses when a task ends in review, blocked or failed |
+| `questions` | Every task waiting for your answers, oldest first |
+| `answer <project> <N>: <text>` | Answer (or reply to the ❓ message); number several answers `1. …`, `2. …`, or use `all: …` |
+| `skip <project> <N>` | Leave a paused task and go on with its chain |
 | `next <project>` | Queue the task after the last one CTC saw finish |
 | `queue` · `clear` | Show / remove waiting jobs |
 | `stop` · `resume` | Let the current job finish, then hold / release the hold |

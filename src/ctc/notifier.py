@@ -23,7 +23,6 @@ from ctc.runner import RunOutcome, redact
 log = logging.getLogger("ctc.notifier")
 
 MESSAGE_LIMIT = 4000  # UTF-16 units; Telegram's own limit is 4096
-MAX_QUESTIONS = 5
 QUESTION_MAX = 500
 SEND_ATTEMPTS = 3
 
@@ -189,6 +188,19 @@ def outcome_label(outcome: RunOutcome) -> str:
     return outcome.kind.replace("_", " ")
 
 
+def review_lines(project: str, task: int, summary: str, questions: list[str]) -> list[str]:
+    """The ❓ message. Every question is listed (a long message is split when sent)."""
+    lines = [f"❓ {task_label(project, task)} needs you:"]
+    if summary:
+        lines.append(summary)
+    for number, question in enumerate(questions, 1):
+        if len(question) > QUESTION_MAX:
+            question = question[: QUESTION_MAX - 1] + "…"
+        lines.append(f"{number}. {question}")
+    lines.append(f"Reply to this message, or send: answer {project} {task}: <text>")
+    return lines
+
+
 def outcome_message(
     project: str,
     task: int,
@@ -225,14 +237,7 @@ def outcome_message(
         return " · ".join(parts) + _denials(outcome) + tail
 
     if result and result.status == "REVIEW":
-        lines = [f"❓ {label} needs you:", result.summary]
-        for number, question in enumerate(result.questions[:MAX_QUESTIONS], 1):
-            if len(question) > QUESTION_MAX:
-                question = question[: QUESTION_MAX - 1] + "…"
-            lines.append(f"{number}. {question}")
-        if len(result.questions) > MAX_QUESTIONS:
-            lines.append(f"(+{len(result.questions) - MAX_QUESTIONS} more in the task report)")
-        lines.append("Answering from Telegram isn't built yet.")
+        lines = review_lines(project, task, result.summary, result.questions)
         return "\n".join(lines) + tail + on_pc + _denials(outcome)
 
     if outcome.kind == "usage_limit":
@@ -274,19 +279,27 @@ class Notifier:
     async def send(self, text: str) -> bool:
         ok = True
         for chunk in split_message(self.redactor(text)):
-            ok = await self._send_chunk(chunk) and ok
+            ok = await self._send_chunk(chunk) is not None and ok
         return ok
 
-    async def _send_chunk(self, chunk: str) -> bool:
+    async def send_tracked(self, text: str) -> list[int]:
+        """Like `send`, but returns the ids of the messages that arrived (for reply mapping)."""
+        ids = []
+        for chunk in split_message(self.redactor(text)):
+            if (message_id := await self._send_chunk(chunk)) is not None:
+                ids.append(message_id)
+        return ids
+
+    async def _send_chunk(self, chunk: str) -> int | None:
         timed_out = False
         for attempt in range(1, SEND_ATTEMPTS + 1):
             try:
-                await self._bot.send_message(
+                sent = await self._bot.send_message(
                     chat_id=self._chat_id,
                     text=chunk,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-                return True
+                return getattr(sent, "message_id", 0)  # None only from test doubles
             except RetryAfter as exc:
                 wait = exc.retry_after
                 if isinstance(wait, timedelta):
@@ -294,20 +307,20 @@ class Notifier:
                 error, delay = exc, min(float(wait) + 1, 60.0)
             except BadRequest as exc:  # a NetworkError subclass, but retrying can't help
                 log.error("send rejected: %s", exc)
-                return False
+                return None
             except TimedOut as exc:
                 # The message may have arrived, so retry only once (a duplicate beats a loss).
                 if timed_out:
                     log.error("send timed out twice")
-                    return False
+                    return None
                 timed_out, error, delay = True, exc, 2.0
             except NetworkError as exc:
                 error, delay = exc, 2.0 * attempt
             except TelegramError as exc:
                 log.error("send failed: %s", exc)
-                return False
+                return None
             log.warning("send attempt %d failed: %s", attempt, type(error).__name__)
             if attempt < SEND_ATTEMPTS:
                 await asyncio.sleep(delay)
         log.error("message not sent after %d attempts", SEND_ATTEMPTS)
-        return False
+        return None

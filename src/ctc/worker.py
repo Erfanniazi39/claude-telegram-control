@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ctc.answers import fresh_prompt, resume_prompt
 from ctc.db import PAUSING, WAITING, Chain, Finish, Job, Store
 from ctc.notifier import (
     Notifier,
@@ -248,10 +249,16 @@ class Worker:
 
     def _spec(self, job: Job, project: Project) -> RunSpec:
         resume = bool(job.session_started)
+        prompt = (job.next_prompt or job.prompt) if resume else job.prompt
+        original = job.prompt  # for a fresh start when the session can't be resumed
+        # Undelivered answers win over any other resume prompt, until a run returns a result.
+        if answers := self.store.pending_answers(job.id):
+            original = fresh_prompt(job, answers)
+            prompt = resume_prompt(job, answers) if resume else original
         return RunSpec(
             project_dir=project.path,
-            prompt=(job.next_prompt or job.prompt) if resume else job.prompt,
-            original_prompt=job.prompt,
+            prompt=prompt,
+            original_prompt=original,
             model=job.model,
             effort=job.effort,
             session_id=job.session_id,
@@ -319,6 +326,7 @@ class Worker:
             )
             return
 
+        had_answers = bool(self.store.pending_answers(job.id))
         finish, hold = finish_from(outcome)
         finished, chain = self.store.finish_job(job.id, finish)
         if hold:
@@ -334,7 +342,15 @@ class Worker:
             follow_up=follow_up.strip("\n") or None,
             next_up=self._next_up(finished, chain),
         )
-        await self.notifier.send(text)
+        if outcome.resume_lost and had_answers:
+            text = (
+                f"⚠️ {job_label(job)}: the old session was gone, so this was a fresh run with your"
+                f" questions and answers.\n{text}"
+            )
+        if finished.status == "REVIEW":
+            self.store.record_messages(await self.notifier.send_tracked(text), finished)
+        else:
+            await self.notifier.send(text)
 
     # --- message parts --------------------------------------------------------------------------
 

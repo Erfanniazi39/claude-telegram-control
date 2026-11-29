@@ -26,6 +26,7 @@ from telegram.ext import (
 )
 from telegram.request import BaseRequest, HTTPXRequest
 
+from ctc.answers import parse_answers, question_message, questions_of, unanswered
 from ctc.config import Settings
 from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
 from ctc.notifier import Notifier, Redactor, format_duration, task_label
@@ -58,6 +59,9 @@ queue — waiting jobs · clear — remove them
 stop — finish the current job, then hold · resume — release the hold
 cancel — kill the current job now
 continue <chain> — resume a paused chain
+questions — tasks waiting for your answers
+answer <project> <N>: <text> — or reply to the ❓ message
+skip <project> <N> — leave a paused task and go on with its chain
 projects — registered projects and their task counts
 tasks <project> — a project's task table"""
 
@@ -67,19 +71,26 @@ tasks <project> — a project's task table"""
 @dataclass(frozen=True)
 class Command:
     # ping | help | status | run | next | queue | clear | stop | resume | cancel | continue
-    # | projects | tasks | error
+    # | projects | tasks | questions | answer | skip | error
     name: str
     project: str = ""
     tasks: tuple[int, ...] = ()
     chain: int = 0  # continue: 0 = the only paused chain
     error: str = ""
+    body: str = ""  # answer: the text, newlines kept
 
 
 _RUN_USAGE = "Usage: run <project> <N>, N-M or N,M,K, for example: run example 3-5"
 _TASKS_USAGE = "Usage: tasks <project>, for example: tasks example"
 _NEXT_USAGE = "Usage: next <project>, for example: next example"
 _CONTINUE_USAGE = "Usage: continue <chain>, for example: continue 3"
-_NO_ARGS = ("ping", "help", "status", "projects", "queue", "clear", "stop", "resume", "cancel")
+_ANSWER_USAGE = "Usage: answer <project> <N>: <text>, for example: answer example 3: yes"
+_SKIP_USAGE = "Usage: skip <project> <N>, for example: skip example 3"
+_NO_ARGS = ("ping", "help", "status", "projects", "queue", "clear", "stop", "resume", "cancel") + (
+    "questions",
+)
+# Matched on the raw message, so the answer keeps its line breaks.
+_ANSWER = re.compile(r"\s*\S+\s+(\S+)\s+#?([0-9]{1,3})(?:\s*:|(?=\s))(.*)", re.S)
 _ITEM = re.compile(r"([0-9]{1,3})(?:-([0-9]{1,3}))?")
 
 
@@ -117,6 +128,16 @@ def parse_command(text: str) -> Command:
         return Command("help")
     if verb in _NO_ARGS and not args:
         return Command(verb)
+    if verb == "answer":
+        match = _ANSWER.fullmatch(text)
+        if match is None or not match.group(3).strip():
+            return Command("error", error=_ANSWER_USAGE)
+        task = (int(match.group(2)),)
+        return Command("answer", project=match.group(1), tasks=task, body=match.group(3).strip())
+    if verb == "skip":
+        if len(args) != 2 or not re.fullmatch(r"#?[0-9]{1,3}:?", args[1]):
+            return Command("error", error=_SKIP_USAGE)
+        return Command("skip", project=args[0], tasks=(int(args[1].strip("#:")),))
     if verb in ("tasks", "next"):
         if len(args) != 1:
             return Command("error", error=_TASKS_USAGE if verb == "tasks" else _NEXT_USAGE)
@@ -193,6 +214,9 @@ class CtcBot:
         if self.worker.held:
             text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
         await self.notifier.send(text)
+        for job in self.store.review_jobs():  # a ❓ lost to a crash or a failed send
+            if not self.store.questions_sent(job):
+                await self.ask(job)
         self.worker.start()
 
     async def shutdown(self, app: Application | None = None) -> None:
@@ -254,7 +278,17 @@ class CtcBot:
         message = update.effective_message
         if message is None or not message.text:
             return
-        reply = self.handle(parse_command(message.text), " ".join(message.text.split()))
+        # A reply to a ❓ message is always an answer, whatever it says.
+        replied = message.reply_to_message
+        asked = self.store.message_job(replied.message_id) if replied else None
+        if asked:
+            reply = self.answer_reply(*asked, message.text)
+        else:
+            command = parse_command(message.text)
+            if command.name == "questions":
+                await self.send_questions()
+                return
+            reply = self.handle(command, " ".join(message.text.split()))
         if reply:
             await self.notifier.send(reply)
 
@@ -287,6 +321,10 @@ class CtcBot:
             return self.cancel()
         if name == "continue":
             return self.continue_chain(command.chain)
+        if name == "answer":
+            return self.answer(command.project, command.tasks[0], command.body)
+        if name == "skip":
+            return self.skip(command.project, command.tasks[0])
         return command.error
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -464,6 +502,87 @@ class CtcBot:
             return f"🔁 Chain {chain_id} continues with {target} — {why}."
         return None  # ▶️ follows
 
+    # --- questions and answers (task 07) --------------------------------------------------------
+
+    async def ask(self, job: Job) -> None:
+        """Send a job's ❓ message and remember its id, so a reply to it answers the job."""
+        ids = await self.notifier.send_tracked(question_message(job))
+        self.store.record_messages(ids, job)
+
+    async def send_questions(self) -> None:
+        jobs = self.store.review_jobs()
+        if not jobs:
+            await self.notifier.send("No questions are waiting.")
+        for job in jobs:
+            await self.ask(job)
+
+    def _project_name(self, name: str) -> str:
+        """Resolves an alias; a project since removed from the file is still found by name."""
+        project = self.resolve_project(name)
+        return name if isinstance(project, str) else project.name
+
+    def answer(self, name: str, task: int, body: str) -> str | None:
+        project = self._project_name(name)
+        job = self.store.latest_job(project, task, ("REVIEW",))
+        label = task_label(project[:40], task)
+        if job is None:
+            return f"{label} isn't waiting for an answer. Send: questions"
+        return self._answer_job(job, body)
+
+    def answer_reply(self, job: Job, round_: int, text: str) -> str | None:
+        if job.status != "REVIEW" or job.review_round != round_:
+            return (
+                f"That question round of {job_label(job)} is closed, so nothing was saved."
+                " Send: questions"
+            )
+        return self._answer_job(job, text)
+
+    def _answer_job(self, job: Job, body: str) -> str | None:
+        """Returns None when the ▶️ message follows at once."""
+        label = job_label(job)
+        if self.store.chain(job.chain_id).status != "PAUSED":
+            return (
+                f"The chain of {label} was cleared, so nothing can be resumed."
+                f" Send: run {job.project} {job.task}"
+            )
+        total = len(questions_of(job))
+        parsed = parse_answers(body, total, self.store.pending_answers(job.id))
+        if isinstance(parsed, str):
+            return parsed
+        queued = self.store.add_answers(
+            job.id, parsed, lambda pending: not unanswered(total, pending)
+        )
+        if not queued:
+            missing = unanswered(total, self.store.pending_answers(job.id))
+            listed = ", ".join(str(n) for n in missing)
+            return f"📝 Saved for {label}. Still needed: {listed}"
+        self.worker.wake()
+        if self.worker.held:
+            return (
+                f"📝 Answers saved. {label} resumes after you send resume"
+                f" (queue held: {self.worker.held})."
+            )
+        if self.worker.current is not None:
+            return f"📝 Answers saved. {label} resumes after {self.worker.current.label}."
+        return None
+
+    def skip(self, name: str, task: int) -> str:
+        project = self._project_name(name)
+        job = self.store.latest_job(project, task, PAUSING)
+        if job is None or self.store.chain(job.chain_id).status != "PAUSED":
+            return f"{task_label(project[:40], task)} isn't paused, so there is nothing to skip."
+        job, chain = self.store.skip_job(job.id)
+        self.worker.wake()
+        text = f"⏭️ Skipped {job_label(job)}."
+        waiting = [j for j in self.store.chain_jobs(chain.id) if j.status == "QUEUED"]
+        if chain.status == "DONE":
+            text += f" Chain {chain.id} is finished."
+        elif waiting:
+            text += f" Chain {chain.id} goes on with {job_label(waiting[0])}."
+        if waiting and self.worker.held:
+            text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
+        return text
+
     # --- status ---------------------------------------------------------------------------------
 
     def _paused_lines(self) -> list[str]:
@@ -524,6 +643,8 @@ class CtcBot:
 
 def _result_line(job: Job) -> str:
     status = job.status.lower()
+    if job.cancel_reason == "skipped":
+        status = "skipped"
     if job.status in ("FAILED", "INTERRUPTED") and job.reason:
         status += f": {job.reason[:60]}"
     return f"{task_label(job.project, job.task)} — {status}"

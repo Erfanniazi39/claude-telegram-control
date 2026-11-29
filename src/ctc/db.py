@@ -67,6 +67,7 @@ class Job:
     started_at: int | None
     finished_at: int | None
     updated_at: int
+    review_round: int
 
     @property
     def task(self) -> int:
@@ -367,6 +368,12 @@ class Store:
                     job_id,
                 ),
             )
+            if finish.result_json is not None:  # a real result: the answers did their job
+                self._consume_answers(job_id)
+            if finish.status == "REVIEW":
+                self.conn.execute(
+                    "UPDATE jobs SET review_round = review_round + 1 WHERE id = ?", (job_id,)
+                )
             job = self.job(job_id)
             self._event("state_change", job_id=job_id, to=finish.status, reason=finish.reason)
             self._settle_chain(
@@ -437,6 +444,128 @@ class Store:
             self._event("state_change", chain_id=chain_id, to="ACTIVE", by="continue")
             self._settle_chain(chain_id, pause=False)  # nothing left → DONE
         return self.job(stopped[0].id) if stopped else None
+
+    # --- questions and answers (task 07) --------------------------------------------------------
+
+    def review_jobs(self) -> list[Job]:
+        """Jobs waiting for the owner's answers (their chain is still open), oldest first."""
+        rows = self.conn.execute(
+            "SELECT j.* FROM jobs j JOIN chains c ON c.id = j.chain_id"
+            " WHERE j.status = 'REVIEW' AND c.status = 'PAUSED' ORDER BY j.finished_at, j.id"
+        ).fetchall()
+        return [_row(Job, r) for r in rows]
+
+    def latest_job(self, project: str, task: int, statuses: tuple[str, ...]) -> Job | None:
+        """The newest job of a task in one of `statuses`, preferring one in a paused chain."""
+        marks = ", ".join("?" * len(statuses))
+        row = self.conn.execute(
+            "SELECT j.* FROM jobs j JOIN chains c ON c.id = j.chain_id"
+            f" WHERE j.project = ? AND j.task_no = ? AND j.status IN ({marks})"
+            " ORDER BY c.status = 'PAUSED' DESC, j.id DESC LIMIT 1",
+            (project, f"{task:02d}", *statuses),
+        ).fetchone()
+        return _row(Job, row)
+
+    def pending_answers(self, job_id: int) -> dict[int, str]:
+        """Answers not yet delivered to a run that returned a result."""
+        rows = self.conn.execute(
+            "SELECT question_no, text FROM answers WHERE job_id = ? AND consumed_at IS NULL"
+            " ORDER BY question_no",
+            (job_id,),
+        ).fetchall()
+        return {r["question_no"]: r["text"] for r in rows}
+
+    def _consume_answers(self, job_id: int) -> None:
+        self.conn.execute(
+            "UPDATE answers SET consumed_at = ? WHERE job_id = ? AND consumed_at IS NULL",
+            (self.now(), job_id),
+        )
+
+    def add_answers(
+        self,
+        job_id: int,
+        answers: dict[int, str],
+        complete: Callable[[dict[int, str]], bool],
+    ) -> bool:
+        """Store answers for a REVIEW job. When `complete(all pending answers)` is true, the job
+        is queued again and its chain becomes ACTIVE, in the same transaction. True if queued."""
+        now = self.now()
+        with self.tx():
+            job = self.job(job_id)
+            if job is None or job.status != "REVIEW" or self.chain(job.chain_id).status != "PAUSED":
+                raise ValueError("not waiting for answers")
+            for number, text in answers.items():
+                self.conn.execute(
+                    "INSERT INTO answers (job_id, question_no, text, created_at)"
+                    " VALUES (?, ?, ?, ?) ON CONFLICT(job_id, question_no)"
+                    " WHERE consumed_at IS NULL DO UPDATE SET text = excluded.text,"
+                    " created_at = excluded.created_at",
+                    (job_id, number, text, now),
+                )
+            self._event("command", job_id=job_id, command="answer", questions=sorted(answers))
+            if not complete(self.pending_answers(job_id)):
+                return False
+            self.conn.execute(
+                "UPDATE jobs SET status = 'QUEUED', attempts = 0, reason = NULL,"
+                " next_prompt = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+                (now, job_id),
+            )
+            self.conn.execute(
+                "UPDATE chains SET status = 'ACTIVE', updated_at = ? WHERE id = ?",
+                (now, job.chain_id),
+            )
+            self._event("state_change", job_id=job_id, to="QUEUED", by="answer")
+            self._event("state_change", chain_id=job.chain_id, to="ACTIVE", by="answer")
+        return True
+
+    def skip_job(self, job_id: int) -> tuple[Job, Chain]:
+        """An owner-waiting job → CANCELLED (skipped); its chain goes on without it."""
+        now = self.now()
+        with self.tx():
+            job = self.job(job_id)
+            if (
+                job is None
+                or job.status not in PAUSING
+                or self.chain(job.chain_id).status != "PAUSED"
+            ):
+                raise ValueError("not skippable")
+            self.conn.execute(
+                "UPDATE jobs SET status = 'CANCELLED', cancel_reason = 'skipped',"
+                " reason = 'skipped', next_prompt = NULL, finished_at = ?, updated_at = ?"
+                " WHERE id = ?",
+                (now, now, job_id),
+            )
+            self._consume_answers(job_id)
+            self._event("state_change", job_id=job_id, to="CANCELLED", by="skip")
+            self.conn.execute(
+                "UPDATE chains SET status = 'ACTIVE', updated_at = ? WHERE id = ?",
+                (now, job.chain_id),
+            )
+            self._event("state_change", chain_id=job.chain_id, to="ACTIVE", by="skip")
+            self._settle_chain(job.chain_id, pause=False)  # nothing left → DONE
+        return self.job(job_id), self.chain(job.chain_id)
+
+    def record_messages(self, message_ids: list[int], job: Job, kind: str = "review") -> None:
+        """Remember which bot messages ask this job's current questions (reply → answer)."""
+        with self.tx():
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO tg_messages (message_id, job_id, kind, created_at, round)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [(m, job.id, kind, self.now(), job.review_round) for m in message_ids],
+            )
+
+    def message_job(self, message_id: int) -> tuple[Job, int] | None:
+        """(job, question round) that a bot message asked about."""
+        row = self.conn.execute(
+            "SELECT job_id, round FROM tg_messages WHERE message_id = ?", (message_id,)
+        ).fetchone()
+        return (self.job(row["job_id"]), row["round"]) if row else None
+
+    def questions_sent(self, job: Job) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM tg_messages WHERE job_id = ? AND round = ?", (job.id, job.review_round)
+        ).fetchone()
+        return row is not None
 
     def recover_interrupted(self) -> list[Job]:
         """Startup: a job left RUNNING by a crash → INTERRUPTED, its chain → PAUSED.

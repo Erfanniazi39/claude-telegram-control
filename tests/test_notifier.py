@@ -160,10 +160,10 @@ def test_start_and_done_formats():
     )
 
 
-def test_review_format_shows_five_questions_and_resume_hint():
+def test_review_format_shows_every_question_and_the_hints():
     text = message(outcome(status="REVIEW"))
     assert text.startswith("❓ nba · Task 08 needs you:")
-    assert "5. Which port?" in text and "6. " not in text and "+2 more" in text
+    assert "7. Which port?" in text and "answer nba 8: <text>" in text
     assert f"cd /srv/nba && claude --resume {SESSION}" in text
 
 

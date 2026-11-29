@@ -88,7 +88,7 @@ one, so every job has a chain.
 | `RETRY_WAIT` / `LIMIT_WAIT` | `CANCELLED` | `clear` or `cancel` | bot |
 | `REVIEW` | `QUEUED` | Owner answered all questions (`answer` or reply). Resume prompt carries the answers | bot (07) |
 | `REVIEW` / `BLOCKED` / `FAILED` / `INTERRUPTED` | `QUEUED` | `continue <chain>`: re-run the same task by resuming its session; `attempts` reset to 0 | bot |
-| `REVIEW` / `BLOCKED` / `FAILED` | `CANCELLED` | `skip <p> N` (reason `skipped`); chain resumes with the next job | bot |
+| `REVIEW` / `BLOCKED` / `FAILED` / `INTERRUPTED` | `CANCELLED` | `skip <p> N` (reason `skipped`); chain resumes with the next job | bot |
 
 `DONE` and `CANCELLED` never change again. A re-run of a DONE task is a new job.
 
@@ -115,6 +115,14 @@ So chains run in the order they were created, and a chain never runs two jobs at
 `stop` lets the RUNNING job finish, then holds; `resume` releases. The hold is stored in `kv` so it
 survives restarts.
 
+**Answers (task 07, `answers.py`).** `answer <p> N: …` or a reply to a ❓ message stores rows in
+`answers`; the job is queued once every question has one (`all: …` covers all; stored as number 0).
+Answers stay pending until a run returns a valid result, so a usage limit, a crash or `continue` can't
+lose them: the worker builds the prompt from the pending rows at each launch. `jobs.review_round` counts
+REVIEW endings and `tg_messages.round` records which round a ❓ asked, so a reply to an old ❓ is
+rejected (migration `0002`). A ❓ that never arrived is sent again at startup; `questions` sends one
+replyable message per job. A job whose chain was cleared can't be answered.
+
 **Until task 08 (implemented in task 06):** a transient error ends the job `FAILED` (chain paused); a
 usage limit ends it `FAILED` and sets the hold (`usage limit, resets HH:MM`); an auth or missing-binary
 config error also sets the hold. `resume` releases it. A job's model and effort are copied from the task
@@ -134,7 +142,7 @@ table at enqueue, so later table edits don't change jobs already queued.
 | Why | Prompt sent with `--resume` |
 |---|---|
 | Retry / restart / limit wait | `CTC: the previous run of task NN was interrupted (<reason>). Continue the task from where you stopped. First check git status, recent commits and the tracker task, so you don't redo or duplicate finished steps.` |
-| Answers (07) | `CTC: the owner answered your questions for task NN:\n1. <q1>\n   → <a1>\n2. …\nContinue the task with these answers.` |
+| Answers (07) | `CTC: the owner answered your questions for task NN.` + each question with its answer + `Continue the task per CLAUDE.md. …`. If the session is gone: the first-launch prompt plus the same block, and the owner is told |
 | `continue` after BLOCKED/FAILED | `CTC: the owner says continue task NN.` + optional owner note. `Re-check what blocked you before retrying.` |
 
 ## 4. Runner contract (task 03)
@@ -179,25 +187,26 @@ Process settings:
 ```python
 @dataclass
 class RunOutcome:
-    kind: Literal["result", "transient", "usage_limit", "task_failure", "config_error",
-                  "cancelled", "timeout"]
-    result: TaskResult | None        # validated structured output (§5), when kind == "result"
-    reason: str                      # short, redacted, for Telegram
+    kind: Literal[
+        "result", "transient", "usage_limit", "task_failure", "config_error", "cancelled", "timeout"
+    ]
+    result: TaskResult | None  # validated structured output (§5), when kind == "result"
+    reason: str  # short, redacted, for Telegram
     session_id: str
-    reset_at: int | None             # unix seconds, for usage_limit
-    permission_denials: list[dict]   # from the result line
+    reset_at: int | None  # unix seconds, for usage_limit
+    permission_denials: list[dict]  # from the result line
     exit_code: int | None
     num_turns: int | None
     duration_ms: int | None
-    cost_usd: float | None           # notional on Pro; logged only
+    cost_usd: float | None  # notional on Pro; logged only
     # added in task 03:
-    hold: bool                       # auth error / missing binary → global hold + alert
-    session_started: bool            # system/init seen → next launch uses --resume
-    model: str | None                # actual model from system/init
-    rate_limits: list[dict]          # every rate_limit_info seen (worker stores them in kv)
-    last_tool: str | None            # last tool call, redacted
-    raw_result: dict | None          # the final result line
-    wall_ms: int | None              # measured by CTC
+    hold: bool  # auth error / missing binary → global hold + alert
+    session_started: bool  # system/init seen → next launch uses --resume
+    model: str | None  # actual model from system/init
+    rate_limits: list[dict]  # every rate_limit_info seen (worker stores them in kv)
+    last_tool: str | None  # last tool call, redacted
+    raw_result: dict | None  # the final result line
+    wall_ms: int | None  # measured by CTC
 ```
 
 Implemented in `src/ctc/runner.py` as `run_task(spec: RunSpec, *, cancel=None, on_event=None)`.
@@ -238,7 +247,7 @@ Reading the result:
 3. Otherwise → `FAILED`, reason `no result`.
 
 Sanity rules: `REVIEW` with no questions → `FAILED` (`REVIEW without questions`). `summary` is truncated to
-300 chars and redacted before sending. Questions beyond 5 are kept in the DB, and Telegram shows the first 5.
+300 chars and redacted before sending. Telegram shows every question.
 
 If the end-to-end test (task 09) shows structured output failing on long runs, the fallback is the
 `CTC-RESULT:` line from D8: add one rule to §6 and a parser in step 2.
@@ -458,7 +467,7 @@ Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything e
 | `projects` · `tasks <p>` | List projects / a project's task table | 05 |
 | `questions` | Everything waiting for the owner's input | 07 |
 | `answer <p> N: …` or reply to the ❓ message | Answer, then the task resumes and the chain continues | 07 |
-| `skip <p> N` | Leave a paused (REVIEW, BLOCKED or FAILED) task and continue the chain | 07 |
+| `skip <p> N` | Leave a paused (REVIEW, BLOCKED, FAILED or INTERRUPTED) task and continue the chain | 07 |
 | `digest` · `digest off\|on\|HH:MM` | Daily summary now / schedule it | 11 |
 
 Change from the protocol note: `skip` also works for BLOCKED and FAILED tasks, not only REVIEW

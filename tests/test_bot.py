@@ -28,6 +28,7 @@ class FakeRequest(BaseRequest):
     def __init__(self):
         self.sent: list[str] = []
         self.fail_sends = False
+        self.count = 0  # message ids stay unique when a test clears `sent`
 
     @property
     def read_timeout(self):
@@ -49,7 +50,8 @@ class FakeRequest(BaseRequest):
             assert params["chat_id"] == OWNER
             self.sent.append(params["text"])
             chat = {"id": OWNER, "type": "private"}
-            result = {"message_id": len(self.sent), "date": 0, "chat": chat, "text": "x"}
+            self.count += 1
+            result = {"message_id": self.count, "date": 0, "chat": chat, "text": "x"}
         else:
             raise AssertionError(f"unexpected request {url.rsplit('/', 1)[-1]}")
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -61,7 +63,9 @@ class Harness:
         self.tmp_path = tmp_path
         self.update_id = 0
 
-    async def say(self, text, *, user=OWNER, chat=None, chat_type="private", key="message"):
+    async def say(
+        self, text, *, user=OWNER, chat=None, chat_type="private", key="message", reply_to=None
+    ):
         self.update_id += 1
         message = {
             "message_id": self.update_id,
@@ -70,6 +74,13 @@ class Harness:
             "from": {"id": user, "is_bot": False, "first_name": "u"},
             "text": text,
         }
+        if reply_to is not None:  # the id FakeRequest gave that bot message
+            message["reply_to_message"] = {
+                "message_id": reply_to,
+                "date": 0,
+                "chat": message["chat"],
+                "text": "x",
+            }
         update = Update.de_json({"update_id": self.update_id, key: message}, self.app.bot)
         await self.app.process_update(update)
 
@@ -117,6 +128,10 @@ class Harness:
         if not log.exists():
             return []
         return [json.loads(line)["argv"] for line in log.read_text().splitlines()]
+
+    def message_id(self, index: int = -1) -> int:
+        """The Telegram id of a message in `sent`."""
+        return self.request.count - len(self.sent) + 1 + index % len(self.sent)
 
     @property
     def sent(self):
@@ -218,6 +233,11 @@ def blocking_run():
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("answer d 8: yes\nand no", Command("answer", project="d", tasks=(8,), body="yes\nand no")),
+        ("/answer d #8 : yes", Command("answer", project="d", tasks=(8,), body="yes")),
+        ("Answer d 8 yes", Command("answer", project="d", tasks=(8,), body="yes")),
+        ("skip d 8", Command("skip", project="d", tasks=(8,))),
+        ("questions", Command("questions")),
         ("ping", Command("ping")),
         ("  Ping ", Command("ping")),
         ("/help@ctc_bot", Command("help")),
@@ -717,6 +737,191 @@ async def test_untrusted_folder_with_an_allowlist_gets_a_warning(
     assert len(warned) == (0 if trusted else 1)
     blocking_run.release.set()
     await harness.settle()
+
+
+# --- questions and answers ----------------------------------------------------------------------
+
+
+def scenarios(monkeypatch, mapping: dict[str, str]) -> None:
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO_MAP", json.dumps(mapping))
+
+
+async def to_review(make_harness, monkeypatch) -> Harness:
+    """A chain of three whose task 02 ends REVIEW with two questions."""
+    scenarios(monkeypatch, {"task 02": "review"})
+    harness = await make_harness()
+    await harness.say("run demo 1-3")
+    await harness.settle()
+    scenarios(monkeypatch, {})
+    return harness
+
+
+def review_job(harness: Harness):
+    return harness.bot.store.chain_jobs(1)[1]
+
+
+async def test_review_answer_done_and_the_chain_continues(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    question = harness.sent[-1]
+    assert question.startswith("❓ demo · Task 02 needs you:\nNeed input.\n1. Which port?")
+    assert "Reply to this message, or send: answer demo 2: <text>" in question
+
+    await harness.say("answer d 2: 1. 8080\n2. yes, keep it\nfor one release")
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3 and harness.chain_status() == "DONE"
+    resumed = harness.launches()[2]
+    assert arg(resumed, "--resume") == review_job(harness).session_id
+    prompt = arg(resumed, "-p")
+    assert "1. Which port?\n   → 8080" in prompt
+    assert "2. Keep the old API?\n   → yes, keep it\n     for one release" in prompt
+    assert "Continue the task per CLAUDE.md" in prompt
+    assert harness.bot.store.pending_answers(review_job(harness).id) == {}
+
+
+async def test_partial_answers_wait_for_the_rest(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    await harness.say("answer demo 2: no idea")
+    assert "Number your answers" in harness.sent[-1]
+    await harness.say("answer demo 2: 2. no")
+    assert harness.sent[-1] == "📝 Saved for demo · Task 02. Still needed: 1"
+    assert harness.statuses()[1] == "REVIEW"
+    await harness.say("answer demo 2: 8080")  # the only one left
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3
+    assert "→ 8080" in arg(harness.launches()[2], "-p")
+
+
+async def test_reply_to_the_question_message_is_an_answer(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    asked = harness.message_id()
+    await harness.say("all: status", reply_to=asked)  # a reply is never a command
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3
+    assert "→ status" in arg(harness.launches()[2], "-p")
+    await harness.say("all: again", reply_to=asked)
+    assert "question round of demo · Task 02 is closed" in harness.sent[-1]
+    await harness.say("ping", reply_to=9999)  # replies to other messages stay commands
+    assert harness.sent[-1] == "pong 🟢"
+
+
+async def test_an_old_question_message_cannot_answer_a_new_round(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    old = harness.message_id()
+    scenarios(monkeypatch, {"task 02": "review"})  # it asks again
+    await harness.say("all: first", reply_to=old)
+    await harness.settle()
+    assert review_job(harness).status == "REVIEW" and review_job(harness).review_round == 2
+    await harness.say("all: stale", reply_to=old)
+    assert "closed, so nothing was saved" in harness.sent[-1]
+    assert harness.bot.store.pending_answers(review_job(harness).id) == {}
+
+
+async def test_lost_session_starts_fresh_with_the_answers_and_says_so(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "no_conversation")
+    await harness.say("answer demo 2: all: yes")
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3
+    failed, fresh = harness.launches()[2:4]
+    assert "--resume" in failed and "--session-id" in fresh
+    prompt = arg(fresh, "-p")
+    assert prompt.startswith("run task 02\n") and "1. Which port?" in prompt and "→ yes" in prompt
+    assert any(t.startswith("⚠️ demo · Task 02: the old session was gone") for t in harness.sent)
+
+
+async def test_answers_survive_a_usage_limit_and_continue(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    scenarios(monkeypatch, {"task 02": "usage_limit"})
+    await harness.say("answer demo 2: all: use 8080")
+    await harness.settle()
+    assert harness.statuses()[1] == "FAILED"
+    scenarios(monkeypatch, {})
+    await harness.say("resume")
+    await harness.say("continue 1")
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3
+    assert "→ use 8080" in arg(harness.launches()[3], "-p")
+
+
+async def test_answer_while_held_waits_for_resume(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    await harness.say("stop")
+    await harness.say("answer demo 2: all: ok")
+    assert "resumes after you send resume" in harness.sent[-1]
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "QUEUED", "QUEUED"] and len(harness.launches()) == 2
+    await harness.say("resume")
+    await harness.settle()
+    assert harness.statuses() == ["DONE"] * 3
+
+
+async def test_questions_lists_oldest_first_and_each_can_be_replied_to(make_harness, monkeypatch):
+    scenarios(monkeypatch, {"task 01": "review", "task 03": "review"})
+    harness = await make_harness()
+    await harness.say("questions")
+    assert harness.sent[-1] == "No questions are waiting."
+    await harness.say("run demo 3")
+    await harness.say("run demo 1")
+    await harness.settle()
+    harness.sent.clear()
+    await harness.say("questions")
+    assert [t.splitlines()[0] for t in harness.sent] == [
+        "❓ demo · Task 03 needs you:",
+        "❓ demo · Task 01 needs you:",
+    ]
+    scenarios(monkeypatch, {})
+    await harness.say("all: ok", reply_to=harness.message_id(0))
+    await harness.settle()
+    assert harness.statuses(1) == ["DONE"] and harness.statuses(2) == ["REVIEW"]
+
+
+async def test_a_question_that_never_arrived_is_sent_after_a_restart(make_harness, monkeypatch):
+    scenarios(monkeypatch, {"task 01": "review"})
+    first = await make_harness()
+    first.request.fail_sends = True
+    await first.say("run demo 1")
+    await first.settle()
+    await first.bot.shutdown()
+    second = await make_harness(keep_hello=True)
+    assert second.sent[1].startswith("❓ demo · Task 01 needs you:")
+    assert second.bot.store.questions_sent(second.bot.store.chain_jobs(1)[0])
+
+
+async def test_a_cleared_chain_cannot_be_answered(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    asked = harness.message_id()
+    await harness.say("clear")
+    await harness.say("answer demo 2: all: ok")
+    assert "was cleared" in harness.sent[-1] and "run demo 2" in harness.sent[-1]
+    await harness.say("all: ok", reply_to=asked)
+    assert "was cleared" in harness.sent[-1]
+    await harness.say("questions")
+    assert harness.sent[-1] == "No questions are waiting."
+    await harness.say("skip demo 2")
+    assert "nothing to skip" in harness.sent[-1]
+
+
+async def test_skip_leaves_the_task_and_continues_the_chain(make_harness, monkeypatch):
+    harness = await to_review(make_harness, monkeypatch)
+    await harness.say("skip d 2")
+    assert harness.sent[-1] == "⏭️ Skipped demo · Task 02. Chain 1 goes on with demo · Task 03."
+    await harness.settle()
+    assert harness.statuses() == ["DONE", "CANCELLED", "DONE"] and harness.chain_status() == "DONE"
+    assert arg(harness.launches()[-1], "-p") == "run task 03"
+    await harness.say("status")
+    assert "demo · Task 02 — skipped" in harness.sent[-1]
+    await harness.say("answer demo 2: late")
+    assert "isn't waiting for an answer" in harness.sent[-1]
+
+
+async def test_skip_of_the_last_blocked_task_finishes_the_chain(make_harness, monkeypatch):
+    scenarios(monkeypatch, {"task 01": "blocked"})
+    harness = await make_harness()
+    await harness.say("run demo 1")
+    await harness.settle()
+    await harness.say("skip demo 1")
+    assert harness.sent[-1] == "⏭️ Skipped demo · Task 01. Chain 1 is finished."
+    assert harness.chain_status() == "DONE"
 
 
 # --- restart recovery ---------------------------------------------------------------------------

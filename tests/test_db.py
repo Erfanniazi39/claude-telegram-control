@@ -38,7 +38,7 @@ def run_to(store, job, status, **kw):
 
 
 def test_migrations_build_the_schema_on_an_empty_db(store, tmp_path):
-    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 1
+    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 2
     tables = {
         r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
@@ -47,7 +47,7 @@ def test_migrations_build_the_schema_on_an_empty_db(store, tmp_path):
     assert store.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     store.close()
     again = Store(tmp_path / "ctc.db")  # reopening applies nothing twice
-    assert again.schema_version() == 1
+    assert again.schema_version() == 2
     again.close()
 
 

@@ -124,6 +124,7 @@ class RunOutcome:
     last_tool: str | None = None  # last tool call, redacted, for `status`
     raw_result: dict | None = None  # the final `result` line as parsed
     wall_ms: int | None = None  # measured by CTC
+    resume_lost: bool = False  # the session to resume was gone; ran fresh instead
 
 
 # --- redaction ----------------------------------------------------------------------------------
@@ -622,6 +623,7 @@ async def run_task(
     child = child_env(env)
     argv = build_argv(spec, prompt=spec.prompt, resume=spec.resume)
     raw = await _run_once(spec, argv, child, cancel, on_event, on_spawn)
+    resume_lost = False
 
     if (
         spec.resume
@@ -631,10 +633,12 @@ async def run_task(
         and "No conversation found" in raw.stderr
     ):
         log.warning("resume found no conversation; relaunching once with --session-id")
+        resume_lost = True
         argv = build_argv(spec, prompt=spec.original_prompt or spec.prompt, resume=False)
         raw = await _run_once(spec, argv, child, cancel, on_event, on_spawn)
 
     outcome = classify(raw, spec)
+    outcome.resume_lost = resume_lost
     outcome.wall_ms = int((time.monotonic() - started) * 1000)
     log.info(
         "run finished: kind=%s exit=%s turns=%s reason=%s",
