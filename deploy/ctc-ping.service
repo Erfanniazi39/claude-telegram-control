@@ -1,0 +1,7 @@
+# systemd *user* unit, started by ctc-ping.timer. Replace /path/to/claude-telegram-control.
+[Unit]
+Description=Alert if Claude Telegram Control is down
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /path/to/claude-telegram-control/deploy/ctc-ping.sh

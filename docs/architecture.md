@@ -543,7 +543,8 @@ open job (queued, running or in a paused chain) it says so instead of queueing i
 - Usage warning (new): `⚠️ Usage: 7-day window at 76%, resets Tue 11:30`
 - Denials (new, appended to any outcome): `🔐 denied: Bash(docker compose up)`
 - Permission request (task 10, §13): `🔐 nba · Task 08 wants to run:` + tool name + command/input + `No answer in 15 min = deny.` + [✅ Allow once] [❌ Deny] [⛔ Deny + stop]; after the decision the buttons go and a line like `→ ✅ Allowed once` is added
-- Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued` + one line per recovered job (§7.3)
+- Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued, 1 paused chain` + one line per recovered job (§7.3). Rate-limited: 3 starts in 10 min, then one ⚠️, then quiet
+- Digest (task 11, `digest.py`): finished today per project, waiting chains, failures, queue, run totals, usage windows; state in `kv.digest`. Heartbeat: `watchdog.py`
 - Chain hints (task 06), appended to outcomes: `Chain 4 paused, 2 more waiting. Send: continue 4 · or clear`,
   `🏁 Chain 4 done: 3/3 tasks.`; ▶️ shows `chain 4 (2/3)` for chains of more than one task
 

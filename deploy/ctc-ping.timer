@@ -1,0 +1,11 @@
+# Copy with ctc-ping.service to ~/.config/systemd/user/, then:
+# systemctl --user daemon-reload && systemctl --user enable --now ctc-ping.timer
+[Unit]
+Description=Check Claude Telegram Control every 5 minutes
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

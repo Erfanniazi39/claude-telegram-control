@@ -270,6 +270,13 @@ class Store:
         ).fetchall()
         return [_row(Job, r) for r in rows]
 
+    def jobs_since(self, since: int) -> list[Job]:
+        """Jobs that changed at or after `since`, in the order they finished (digest, task 11)."""
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE updated_at >= ? ORDER BY finished_at, id", (since,)
+        ).fetchall()
+        return [_row(Job, r) for r in rows]
+
     def latest_status_by_task(self, project: str) -> dict[int, str]:
         """Status of the newest job of every task of a project that CTC has ever queued."""
         rows = self.conn.execute(

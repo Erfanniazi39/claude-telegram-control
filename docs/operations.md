@@ -27,6 +27,32 @@ The PC must stay awake. Only one bot can run per data directory: a second one ex
 Stopping is safe at any time. A running task is killed, stays `RUNNING` in the database and
 resumes its session at the next start. Messages sent to the bot while it is offline are dropped.
 
+## Watchdog, startup message and digest
+
+- **Restarts:** `Restart=on-failure`, 10 s apart. After 10 starts in 10 minutes systemd gives up
+  (`systemctl --user reset-failed ctc && systemctl --user start ctc` once fixed).
+- **Hangs:** `WatchdogSec=120`. The bot sends `sd_notify` heartbeats only while its event loop
+  turns and the worker is alive. During startup (waiting for the network) it pings unconditionally.
+- **🟢 CTC online:** sent for the first 3 starts in 10 minutes. The 4th sends one ⚠️, later ones
+  nothing, until fewer than 4 starts fall in the window. A job given up on (⛔) is always reported.
+- **Digest:** daily at 21:00 local time. `digest` shows it now; `digest off|on|HH:MM`. If the bot
+  was off at that time it is sent when it starts, the same day only. Cost and time are the totals
+  of each job touched today (a job spanning days counts in full).
+
+### Down alert (optional)
+
+`ctc-ping.timer` checks the service every 5 minutes and, after two failed checks in a row, sends one
+⚠️ through the Bot API with curl. It reads the token from `~/.config/ctc/.env` (passed to curl on
+stdin, not on its command line). Add an `HTTPS_PROXY=` line there if you need a proxy.
+
+```bash
+cp deploy/ctc-ping.service deploy/ctc-ping.timer ~/.config/systemd/user/
+# edit the path in ctc-ping.service
+systemctl --user daemon-reload && systemctl --user enable --now ctc-ping.timer
+```
+
+It also alerts when you stop the bot on purpose: `systemctl --user stop ctc-ping.timer` first.
+
 ## Logs
 
 ```bash

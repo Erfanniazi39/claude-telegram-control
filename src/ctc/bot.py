@@ -5,6 +5,7 @@ Commands only write to the SQLite store and wake the worker; the worker runs the
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -31,6 +32,16 @@ from ctc.answers import parse_answers, question_message, questions_of, unanswere
 from ctc.approvals import CALLBACK_PREFIX, SOCKET_FILE, Approvals
 from ctc.config import Settings, env_file_path
 from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
+from ctc.digest import (
+    DIGEST_KEY,
+    day_of,
+    day_start,
+    digest_text,
+    due,
+    parse_time,
+    passed,
+    settings_of,
+)
 from ctc.notifier import Notifier, Redactor, format_clock, format_duration, task_label
 from ctc.permissions import deny_rules, protected_paths
 from ctc.registry import (
@@ -44,6 +55,13 @@ from ctc.registry import (
 )
 from ctc.retry import RetryPolicy
 from ctc.runner import run_task
+from ctc.watchdog import (
+    RESTART_WINDOW_S,
+    STARTS_KEY,
+    Heartbeat,
+    note_start,
+    watchdog_interval,
+)
 from ctc.worker import (
     RATE_KEY,
     WINDOW_NAMES,
@@ -59,11 +77,13 @@ log = logging.getLogger("ctc.bot")
 IGNORED_LOG_INTERVAL_S = 60.0
 SHUTDOWN_MARGIN_S = 10.0
 MAX_CHAIN = 30
+DIGEST_CHECK_S = 30.0
 
 HELP_TEXT = """Commands (plain text or /slash):
 ping — alive check
 help — this list
 status — current job, queue, paused chains, last results
+digest — today's summary · digest on|off|HH:MM — the daily one
 run <project> <N> — run task N of a project
 run <project> N-M · run <project> N,M,K — a chain; it pauses on review, blocked or failed
 next <project> — run the next unfinished task
@@ -85,7 +105,7 @@ _UNKNOWN = "Unknown command. Send help."
 @dataclass(frozen=True)
 class Command:
     # ping | help | status | run | next | queue | clear | stop | resume | cancel | continue
-    # | projects | tasks | questions | answer | skip | error
+    # | projects | tasks | questions | answer | skip | digest | error
     name: str
     project: str = ""
     tasks: tuple[int, ...] = ()
@@ -100,6 +120,7 @@ _NEXT_USAGE = "Usage: next <project>, for example: next example"
 _CONTINUE_USAGE = "Usage: continue <chain>, for example: continue 3"
 _ANSWER_USAGE = "Usage: answer <project> <N>: <text>, for example: answer example 3: yes"
 _SKIP_USAGE = "Usage: skip <project> <N>, for example: skip example 3"
+_DIGEST_USAGE = "Usage: digest, digest on, digest off or digest HH:MM"
 _NO_ARGS = ("ping", "help", "status", "projects", "queue", "clear", "stop", "resume", "cancel") + (
     "questions",
 )
@@ -142,6 +163,13 @@ def parse_command(text: str) -> Command:
         return Command("help")
     if verb in _NO_ARGS and not args:
         return Command(verb)
+    if verb == "digest":
+        arg = args[0].lower() if len(args) == 1 else ""
+        if not args:
+            return Command("digest")
+        if arg in ("on", "off") or (arg := parse_time(arg)):
+            return Command("digest", body=arg)
+        return Command("error", error=_DIGEST_USAGE)
     if verb == "answer":
         match = _ANSWER.fullmatch(text)
         if match is None or not match.group(3).strip():
@@ -222,6 +250,9 @@ class CtcBot:
         )
         self._ignored = 0
         self._ignored_logged_at: float | None = None
+        self._digest_task: asyncio.Task | None = None
+        self._beat_task: asyncio.Task | None = None
+        self.heartbeat: Heartbeat | None = None
 
     def register(self, app: Application) -> None:
         # Group -1 runs before every other handler and sees every update type.
@@ -242,6 +273,10 @@ class CtcBot:
             parts.append(f"{_plural(len(recovered), 'interrupted job')} recovered")
         if queued:
             parts.append(f"{queued} queued")
+        if paused := len(self.store.paused_chains()):
+            parts.append(_plural(paused, "paused chain"))
+        announce, starts = note_start(self.store.get_kv(STARTS_KEY), self.store.now())
+        self.store.set_kv(STARTS_KEY, starts)
         text = "🟢 CTC online" + (f" — {', '.join(parts)}" if parts else "")
         if self.approvals is not None and (problem := await self.approvals.start()):
             log.error("permission buttons off: %s", problem)
@@ -272,12 +307,94 @@ class CtcBot:
             text += f"\n{line}"
         if self.worker.held:
             text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
-        await self.notifier.send(text)
+        if announce == "hello":
+            await self.notifier.send(text)
+        else:  # crash loop: one warning, then quiet. A job given up on is still reported.
+            log.warning("restart %d within the window", len(starts["times"]))
+            lines = [line for line in text.splitlines() if line.startswith("⛔")]
+            if announce == "warn":
+                lines.insert(
+                    0,
+                    f"⚠️ CTC restarted {len(starts['times'])} times in"
+                    f" {RESTART_WINDOW_S // 60} min. No more online messages until it settles;"
+                    " check the log: journalctl --user -u ctc",
+                )
+            if lines:
+                await self.notifier.send("\n".join(lines))
         for job in self.store.review_jobs():  # a ❓ lost to a crash or a failed send
             if not self.store.questions_sent(job):
                 await self.ask(job)
         self.notifier.start()
         self.worker.start()
+        self._digest_task = asyncio.create_task(self._digest_loop(), name="ctc-digest")
+        if self.heartbeat is None and (interval := watchdog_interval()):
+            self.heartbeat = Heartbeat(interval)
+            self.heartbeat.start()
+        if self.heartbeat is not None:
+            self._beat_task = asyncio.create_task(self._beat_loop(), name="ctc-heartbeat")
+
+    async def _beat_loop(self) -> None:
+        """Runs on the event loop: no beats if the loop hangs or the worker has died."""
+        while self.worker.task is not None and not self.worker.task.done():
+            self.heartbeat.beat()
+            await asyncio.sleep(self.heartbeat.interval)
+        log.error("worker loop ended; the watchdog will restart the bot")
+
+    async def stop_timers(self) -> None:
+        tasks = [t for t in (self._digest_task, self._beat_task) if t is not None]
+        self._digest_task = self._beat_task = None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    # --- the digest (task 11) -------------------------------------------------------------------
+
+    def digest_now(self) -> str:
+        now = self.store.now()
+        text = digest_text(
+            now,
+            self.store.jobs_since(day_start(now)),
+            self.store.paused_chains(),
+            len(self.store.waiting_jobs()),
+            self._usage_line(),
+        )
+        return self.notifier.redactor(text)
+
+    async def send_due_digest(self) -> bool:
+        now = self.store.now()
+        settings = settings_of(self.store.get_kv(DIGEST_KEY))
+        if not due(settings, now):
+            return False
+        # Marked first: a crash while sending must not repeat it (the outbox keeps it anyway).
+        self.store.set_kv(DIGEST_KEY, {**settings, "last": day_of(now)})
+        await self.notifier.send(self.digest_now())
+        return True
+
+    async def _digest_loop(self) -> None:
+        while True:
+            await asyncio.sleep(DIGEST_CHECK_S)
+            try:
+                await self.send_due_digest()
+            except Exception:
+                log.exception("digest failed")
+
+    def digest_command(self, arg: str) -> str:
+        if not arg:
+            return self.digest_now()
+        settings = settings_of(self.store.get_kv(DIGEST_KEY))
+        if arg == "off":
+            self.store.set_kv(DIGEST_KEY, {**settings, "enabled": False})
+            return "🌙 Daily digest off."
+        if arg != "on":
+            settings["time"] = arg
+        settings["enabled"] = True
+        # A time already past today starts tomorrow; a later one still fires today.
+        now = self.store.now()
+        later = not passed(settings, now)
+        settings["last"] = None if later else day_of(now)
+        self.store.set_kv(DIGEST_KEY, settings)
+        day = "today" if later else "tomorrow"
+        return f"🌙 Daily digest at {settings['time']}, next {day}."
 
     async def shutdown(self, app: Application | None = None) -> None:
         """post_stop: kill a running claude and wait until it is really gone.
@@ -285,6 +402,7 @@ class CtcBot:
         claude has its own process group, so returning early would leave it running. The job
         stays RUNNING in the database and is resumed at the next start.
         """
+        await self.stop_timers()
         current = self.worker.current
         if current is not None:
             await self.notifier.send(
@@ -366,6 +484,8 @@ class CtcBot:
             return HELP_TEXT
         if name == "status":
             return self.status_text()
+        if name == "digest":
+            return self.digest_command(command.body)
         if name == "projects":
             return self.projects_text()
         if name == "tasks":

@@ -728,7 +728,7 @@ async def test_the_outbox_survives_a_restart_and_a_late_question_can_be_answered
     assert [t.splitlines()[0][:22] for t in second.sent] == [
         "▶️ demo · Task 01 · So",
         "❓ demo · Task 01 needs",
-        "🟢 CTC online",
+        "🟢 CTC online — 1 pause",
     ]
     await second.say("all: ok", reply_to=second.message_id(1))
     await second.settle()
@@ -1138,7 +1138,7 @@ async def test_three_restarts_in_a_row_stop_the_job(make_harness, tmp_path):
     running_in_db(tmp_path, restarts=2)
     harness = await make_harness(keep_hello=True)
     assert harness.sent[0] == (
-        "🟢 CTC online — 1 interrupted job recovered\n"
+        "🟢 CTC online — 1 interrupted job recovered, 1 paused chain\n"
         "⛔ demo · Task 01 was interrupted by 3 restarts in a row, so it stopped."
         " Send: continue 1 · or skip demo 1"
     )

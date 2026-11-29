@@ -259,7 +259,8 @@ def child_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     return {
         k: v
         for k, v in src.items()
-        if k not in ("TELEGRAM_BOT_TOKEN", "ALLOWED_USER_ID") and not k.startswith("CTC_")
+        if k not in ("TELEGRAM_BOT_TOKEN", "ALLOWED_USER_ID", "NOTIFY_SOCKET")
+        and not k.startswith(("CTC_", "WATCHDOG_"))  # systemd's heartbeat is the bot's alone
     }
 
 

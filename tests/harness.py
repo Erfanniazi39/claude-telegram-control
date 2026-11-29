@@ -264,6 +264,7 @@ async def make_harness(tmp_path, monkeypatch):
 
     yield make
     for bot in bots:
+        await bot.stop_timers()
         await bot.worker.stop(15)
         if bot.approvals is not None:
             await bot.approvals.stop()
