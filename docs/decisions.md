@@ -9,3 +9,6 @@
 **D49 · 2026-12-01 · Expired usage figures, ping script copy** (task 14)
 - A window whose reset time has passed shows "reset", not the old percentage; with no reset time the figure gets "as of <date>". Why: a stale 91% was shown when the real value was 2%. Alternative: drop the window silently.
 - ctc-ping runs a copy of its script in `~/.local/bin`, so it still alerts when the repo's drive isn't mounted. Cost: recopy after script changes.
+
+**D50 · 2026-12-01 · `acceptEdits` stays the default permission mode** (owner, closes the task 02 question)
+- Runs may create and edit files inside the project folder without asking; everything else outside the allowlist goes to 🔐 buttons, and the hard deny list (D42) always applies. Why: tasks write dozens of files, so per-edit approval would stall chains; every change lands in a git commit and can be reverted. Alternative: `manual` for all projects (still available per project via `permission_mode: manual`).
