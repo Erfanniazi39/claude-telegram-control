@@ -18,6 +18,8 @@ from dataclasses import dataclass, fields
 from importlib import resources
 from pathlib import Path
 
+from ctc.runner import TOKEN_FIELDS
+
 DB_FILE = "ctc.db"
 
 TERMINAL = ("DONE", "CANCELLED")
@@ -74,6 +76,14 @@ class Job:
     review_round: int
     timeouts: int
     restarts: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+    five_hour_start: float | None
+    five_hour_end: float | None
+    seven_day_start: float | None
+    seven_day_end: float | None
 
     @property
     def task(self) -> int:
@@ -112,6 +122,18 @@ class Finish:
     duration_ms: int | None = None
     cost_usd: float | None = None
     session_started: bool = False
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+
+
+# Adds one launch's count to the job's; unlike cost_usd, "never reported" stays NULL.
+_ADD_TOKENS = "".join(f" {name} = COALESCE({name} + ?, {name}, ?)," for name in TOKEN_FIELDS)
+
+
+def _token_params(finish: Finish) -> list[int | None]:
+    return [getattr(finish, name) for name in TOKEN_FIELDS for _ in range(2)]
 
 
 def _row(cls, row: sqlite3.Row | None):
@@ -382,6 +404,20 @@ class Store:
         with self.tx():
             self.conn.execute("UPDATE jobs SET session_started = 1 WHERE id = ?", (job_id,))
 
+    def note_utilization(
+        self, job_id: int, *, five_hour: float | None = None, seven_day: float | None = None
+    ) -> None:
+        """A usage report seen while the job runs: the first one is kept as its start, every one
+        becomes its end. Written at once, so a restart mid-run doesn't lose the start."""
+        with self.tx():
+            self.conn.execute(
+                "UPDATE jobs SET five_hour_start = COALESCE(five_hour_start, ?),"
+                " five_hour_end = COALESCE(?, five_hour_end),"
+                " seven_day_start = COALESCE(seven_day_start, ?),"
+                " seven_day_end = COALESCE(?, seven_day_end) WHERE id = ?",
+                (five_hour, five_hour, seven_day, seven_day, job_id),
+            )
+
     def finish_job(self, job_id: int, finish: Finish) -> tuple[Job, Chain]:
         """RUNNING → a final or owner-waiting state, and the chain follows (§3 chain states)."""
         now = self.now()
@@ -393,6 +429,7 @@ class Store:
                 " num_turns = COALESCE(?, num_turns),"
                 " duration_ms = COALESCE(duration_ms, 0) + COALESCE(?, 0),"
                 " cost_usd = COALESCE(cost_usd, 0) + COALESCE(?, 0),"
+                f"{_ADD_TOKENS}"
                 " session_started = MAX(session_started, ?), pid = NULL, next_prompt = NULL,"
                 " not_before = NULL, restarts = 0, finished_at = ?, updated_at = ?"
                 " WHERE id = ?",
@@ -407,6 +444,7 @@ class Store:
                     finish.num_turns,
                     finish.duration_ms,
                     finish.cost_usd,
+                    *_token_params(finish),
                     int(finish.session_started),
                     now,
                     now,
@@ -454,6 +492,7 @@ class Store:
                 " num_turns = COALESCE(?, num_turns),"
                 " duration_ms = COALESCE(duration_ms, 0) + COALESCE(?, 0),"
                 " cost_usd = COALESCE(cost_usd, 0) + COALESCE(?, 0),"
+                f"{_ADD_TOKENS}"
                 " session_started = MAX(session_started, ?), pid = NULL, updated_at = ?"
                 " WHERE id = ? AND status = 'RUNNING'",
                 (
@@ -466,6 +505,7 @@ class Store:
                     f.num_turns,
                     f.duration_ms,
                     f.cost_usd,
+                    *_token_params(f),
                     int(f.session_started),
                     now,
                     job_id,

@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 
 from ctc.db import Chain, Job
-from ctc.notifier import format_duration, task_label
+from ctc.notifier import format_duration, format_tokens, task_label, total_tokens
 
 DIGEST_KEY = "digest"
 DEFAULT_TIME = "21:00"
@@ -59,7 +59,7 @@ def digest_text(
     queued: int,
     usage_line: str | None = None,
 ) -> str:
-    """`jobs`: every job touched since local midnight. Cost and time are each job's totals."""
+    """`jobs`: every job touched since local midnight. Their totals are whole-job."""
     since = day_start(now)
     finished = [j for j in jobs if j.finished_at is not None and j.finished_at >= since]
     done: dict[str, list[str]] = {}
@@ -102,9 +102,11 @@ def digest_text(
         seconds = sum(j.duration_ms for j in ran) / 1000
         turns = sum(j.num_turns or 0 for j in ran)
         cost = sum(j.cost_usd or 0 for j in ran)
+        tokens = sum(total_tokens(j) or 0 for j in ran)
         lines.append(
             f"📊 {len(ran)} job{'' if len(ran) == 1 else 's'} ran · {format_duration(seconds)}"
             f" · {turns} turns · ≈${cost:.2f} (notional)"
+            + (f" · {format_tokens(tokens)} tokens" if tokens else "")
         )
     if usage_line:
         lines.append(usage_line)

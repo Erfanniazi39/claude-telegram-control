@@ -74,6 +74,7 @@ from ctc.worker import (
     continue_prompt,
     job_label,
     model_effort,
+    usage_suffix,
 )
 
 log = logging.getLogger("ctc.bot")
@@ -360,6 +361,7 @@ class CtcBot:
                 text += (
                     f"\n⛔ {job_label(job)} was {job.reason}, so it stopped."
                     f" Send: continue {job.chain_id} · or skip {job.project} {job.task}"
+                    f"{usage_suffix(job)}"
                 )
                 continue
             when = "when the queue runs again" if later else "now"
@@ -813,6 +815,7 @@ class CtcBot:
         self.worker.wake()
         return (
             f"⛔ {job_label(job)} cancelled (it was waiting to {what})."
+            + usage_suffix(job)
             + self.worker._follow_up(job, chain)
         )
 

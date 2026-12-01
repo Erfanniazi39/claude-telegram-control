@@ -63,7 +63,18 @@ Exit 0, ≈ 6 s wall time. Single JSON object on stdout:
 }
 ```
 
-Fields CTC uses: `is_error`, `subtype`, `terminal_reason`, `api_error_status`, `result`,
+**Token counts across result lines and resumes** (checked 2026-12-01, CLI 2.1.333, haiku):
+- One process can print **more than one `result` line** (seen after a subagent that ran in the background).
+- `usage` covers only its own result line's part, and only the **main conversation** (no subagent tokens).
+  A launch's tokens = the sum over its result lines.
+- `modelUsage` and `total_cost_usd` include subagents and are **running totals**, also across `--resume`
+  (second launch: cost 0.00755 → 0.00802). CTC sums `total_cost_usd` per launch into `jobs.cost_usd`, so a
+  resumed job's notional cost is too high. Whether the totals carry over after another session has run in
+  the same folder was not checked.
+- `rate_limit_event` appeared once per launch in these short runs; its utilization is under
+  `unifiedWindows` (no top-level `utilization` while `allowed`).
+
+Fields CTC uses: `usage` (4 token counts, §above), `is_error`, `subtype`, `terminal_reason`, `api_error_status`, `result`,
 `structured_output` (§7), `session_id`, `num_turns`, `duration_ms`, `total_cost_usd`,
 `permission_denials`, `errors` (present on `error_*` subtypes), `modelUsage` keys (actual model ids).
 

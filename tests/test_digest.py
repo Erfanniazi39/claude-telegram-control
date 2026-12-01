@@ -26,8 +26,8 @@ def test_digest_lists_done_waiting_failures_and_totals(tmp_path):
     finish(store, old, "DONE", duration_ms=1000, cost_usd=5.0)
     clock.t = at(12)
     _, (a, b) = store.add_chain("demo", "run demo 1-2", jobs(1, 2))
-    finish(store, a, "DONE", duration_ms=60_000, num_turns=4, cost_usd=0.5)
-    finish(store, b, "REVIEW", duration_ms=60_000, num_turns=2, cost_usd=0.25)
+    finish(store, a, "DONE", duration_ms=60_000, num_turns=4, cost_usd=0.5, input_tokens=1_500_000)
+    finish(store, b, "REVIEW", duration_ms=60_000, num_turns=2, cost_usd=0.25, output_tokens=40_000)
     _, (c, _) = store.add_chain("nba", "run nba 3-4", jobs(3, 4))
     finish(store, c, "FAILED", reason="boom")
 
@@ -39,7 +39,7 @@ def test_digest_lists_done_waiting_failures_and_totals(tmp_path):
     assert "chain 3: nba · Task 03 — failed, 1 waiting" in text
     assert "⛔ Failures today: 1\nnba · Task 03 — boom" in text
     assert "📥 Queued: 1" in text
-    assert "📊 2 jobs ran" in text and "6 turns · ≈$0.75" in text
+    assert "📊 2 jobs ran" in text and "6 turns · ≈$0.75 (notional) · 1.54M tokens" in text
     assert text.endswith("Usage: 5-hour 20%")
     store.close()
 

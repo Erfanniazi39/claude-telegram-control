@@ -213,6 +213,10 @@ async def test_run_end_to_end_with_fake_cli(make_harness):
     assert harness.sent[0] == "▶️ demo · Task 03 · Sonnet · medium"
     assert harness.sent[1].startswith("✅ demo · Task 03 done — All good.")
     assert "next:" not in harness.sent[1] and "Chain" not in harness.sent[1]
+    # one usage report in the run, so the windows haven't moved
+    assert harness.sent[1].splitlines()[1] == (
+        "📊 100k tokens (in 1k · out 2k · cache 97k) · 5-hour +0%"
+    )
     assert harness.statuses() == ["DONE"] and harness.chain_status() == "DONE"
     await harness.say("status")
     assert harness.sent[-1] == "Idle.\nUsage: 5-hour 20%\nRecent:\ndemo · Task 03 — done"
@@ -326,8 +330,8 @@ async def test_chain_of_three_all_done(make_harness):
     ]
     dones = [t for t in harness.sent if t.startswith("✅")]
     assert len(dones) == 3
-    assert dones[0].endswith("next: 02 (Opus · high)")
-    assert dones[1].endswith("next: 03 (Sonnet · medium)")
+    assert dones[0].splitlines()[0].endswith("next: 02 (Opus · high)")
+    assert dones[1].splitlines()[0].endswith("next: 03 (Sonnet · medium)")
     assert dones[2].endswith("🏁 Chain 1 done: 3/3 tasks.")
     assert harness.statuses() == ["DONE"] * 3 and harness.chain_status() == "DONE"
     launches = harness.launches()
@@ -536,6 +540,7 @@ async def test_cancel_while_waiting_to_retry(make_harness, monkeypatch):
     await harness.say("cancel")
     assert harness.sent[-1] == (
         "⛔ demo · Task 01 cancelled (it was waiting to retry).\n"
+        "📊 100k tokens (in 1k · out 2k · cache 97k) · 5-hour +0%\n"
         "Chain 1 paused, 1 more waiting. Send: continue 1 · or clear"
     )
     assert harness.statuses() == ["CANCELLED", "QUEUED"] and harness.chain_status() == "PAUSED"
@@ -1217,3 +1222,13 @@ async def test_continue_button_on_an_already_blocked_refusal(make_harness, monke
     await harness.press(harness.buttons(refusal)["⏭ Skip"], refusal)
     assert harness.statuses() == ["CANCELLED"] and harness.chain_status() == "DONE"
     assert harness.buttons(refusal) == {}
+
+
+async def test_the_usage_line_shows_how_far_the_windows_moved(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "two_results")
+    harness = await make_harness(clock=FakeClock())
+    await harness.say("run demo 1")
+    await harness.settle()
+    assert harness.sent[-1].splitlines()[1] == (
+        "📊 200k tokens (in 2k · out 4k · cache 194k) · 5-hour +6%"
+    )

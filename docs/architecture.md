@@ -189,7 +189,7 @@ Process settings:
 | `system/init` | `session_started = 1`; actual `model`; log `permissionMode`. |
 | `assistant` with `tool_use` | Progress for `status` (last tool name + short input, redacted). |
 | `rate_limit_event` | Save `rate_limit_info` (both windows) to `kv.rate_limit`; `status == "rejected"` → usage limit. |
-| `result` (last line) | Final outcome: §5 and §7. |
+| `result` | The last one is the final outcome (§5, §7). `usage` token counts are added up over every `result` line of the launch (task 15). |
 
 ### RunOutcome (Python, runner → worker)
 
@@ -208,6 +208,11 @@ class RunOutcome:
     num_turns: int | None
     duration_ms: int | None
     cost_usd: float | None  # notional on Pro; logged only
+    # task 15, from `usage` (None = not reported; subagent tokens are not in it):
+    input_tokens: int | None
+    output_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
     # added in task 03:
     hold: bool  # auth error / missing binary → global hold + alert
     session_started: bool  # system/init seen → next launch uses --resume
@@ -494,6 +499,9 @@ CREATE TABLE kv (                               -- small global state
 `0002_question_rounds.sql` (task 07): `jobs.review_round`, `tg_messages.round`.
 `0003_retries_outbox.sql` (task 08): `jobs.timeouts`, `jobs.restarts`, and
 `outbox (id, created_at, text, job_id, round)` for messages waiting for Telegram (§7.4).
+`0004_tokens.sql` (task 15): `jobs.input_tokens`, `output_tokens`, `cache_creation_input_tokens`,
+`cache_read_input_tokens` (sums over launches, NULL = never reported) and `five_hour_start`,
+`five_hour_end`, `seven_day_start`, `seven_day_end` (utilization 0..1: first value the job saw, latest one).
 
 ## 9. Telegram protocol
 
@@ -573,10 +581,14 @@ outcome they were made for. Nonces and ticks are in memory, so a restart makes o
 - Usage limit: `⏸️ Usage limit — resuming at 17:05` + `nba · Task 08 waits; nothing else starts until then. Send resume to try earlier.`
 - Late message from the outbox: `🕓 from 14:02: <original text>`
 - Usage warning (new): `⚠️ Usage: 7-day window at 76%, resets Tue 11:30`
+- Tokens (task 15), one line under ✅ ❓ ⛔: `📊 1.84M tokens (in 21k · out 38k · cache 1.78M) · 5-hour +6% · 7-day +1%`.
+  Whole job (all launches); total = input + output + cache write + cache read. Unknown parts are left out,
+  no token counts → no line. The deltas are the account's window movement while the job existed (other
+  use counts too); a negative one shows `5-hour reset`. Subagent tokens are not included.
 - Denials (new, appended to any outcome): `🔐 denied: Bash(docker compose up)`
 - Permission request (task 10, §13): `🔐 nba · Task 08 wants to run:` + tool name + command/input + `No answer in 15 min = deny.` + [✅ Allow once] [❌ Deny] [⛔ Deny + stop]; after the decision the buttons go and a line like `→ ✅ Allowed once` is added
 - Bot restarted: `🟢 CTC online — 1 interrupted job recovered, 3 queued, 1 paused chain` + one line per recovered job (§7.3). Rate-limited: 3 starts in 10 min, then one ⚠️, then quiet
-- Digest (task 11, `digest.py`): finished today per project, waiting chains, failures, queue, run totals, usage windows; state in `kv.digest`. Heartbeat: `watchdog.py`
+- Digest (task 11, `digest.py`): finished today per project, waiting chains, failures, queue, run totals (with tokens), usage windows; state in `kv.digest`. Heartbeat: `watchdog.py`
 - Chain hints (task 06), appended to outcomes: `Chain 4 paused, 2 more waiting. Send: continue 4 · or clear`,
   `🏁 Chain 4 done: 3/3 tasks.`; ▶️ shows `chain 4 (2/3)` for chains of more than one task
 

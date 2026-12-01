@@ -118,7 +118,7 @@ def test_check_project(tmp_path):
 
 def test_parses_this_repos_claude_md():
     tasks = {t.number: t for t in parse_task_table((REPO / "CLAUDE.md").read_text("utf-8"))}
-    assert sorted(tasks) == list(range(1, 15))
+    assert sorted(tasks) == list(range(1, 16))
     assert (tasks[2].model, tasks[2].effort, tasks[2].advisor) == ("opus", "high", None)
     assert tasks[4].advisor == "Opus"
     assert tasks[6].depends == (3, 4, 5)

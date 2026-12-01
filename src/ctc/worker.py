@@ -32,10 +32,18 @@ from ctc.notifier import (
     outcome_message,
     start_message,
     task_label,
+    usage_line,
 )
 from ctc.registry import Project
 from ctc.retry import ERROR_CLASS, Plan, RetryPolicy, finish_from, plan_outcome
-from ctc.runner import RunOutcome, RunSpec, TaskResult, describe_tool, run_task
+from ctc.runner import (
+    TOKEN_FIELDS,
+    RunOutcome,
+    RunSpec,
+    TaskResult,
+    describe_tool,
+    run_task,
+)
 
 log = logging.getLogger("ctc.worker")
 
@@ -132,6 +140,21 @@ async def git_is_dirty(folder: Path) -> bool:
     return proc.returncode == 0 and bool(out.strip())
 
 
+def window_utilization(info: dict) -> dict[str, float]:
+    """The 5-hour and 7-day utilization a `rate_limit_info` reports (0..1), if it does."""
+    windows = info.get("unifiedWindows")
+    windows = windows if isinstance(windows, dict) else {}
+    found = {}
+    for name in ("five_hour", "seven_day"):
+        window = windows.get(name)
+        if not isinstance(window, dict):
+            window = info if info.get("rateLimitType") == name else {}
+        value = window.get("utilization")
+        if isinstance(value, int | float):
+            found[name] = float(value)
+    return found
+
+
 # --- leftover processes after a crash (§7.3) ----------------------------------------------------
 
 
@@ -190,6 +213,12 @@ class Recovered:
 
 def job_label(job: Job) -> str:
     return task_label(job.project, job.task)
+
+
+def usage_suffix(job: Job) -> str:
+    """The 📊 line to append to a message about `job` ("" when there is nothing to show)."""
+    line = usage_line(job)
+    return f"\n{line}" if line else ""
 
 
 def model_effort(job: Job) -> str:
@@ -379,7 +408,9 @@ class Worker:
                 job.id, Finish(status="FAILED", reason=project[:200])
             )
             await self.notifier.send(
-                f"⛔ {job_label(job)} could not run — {project}" + self._follow_up(finished, chain),
+                f"⛔ {job_label(job)} could not run — {project}"
+                + usage_suffix(finished)
+                + self._follow_up(finished, chain),
                 buttons=outcome_buttons(finished, chain),
             )
             return
@@ -414,7 +445,9 @@ class Worker:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
                         current.last_tool = self.notifier.redactor(describe_tool(block))
             elif kind == "rate_limit_event" and isinstance(event.get("rate_limit_info"), dict):
-                self._note_rate_limit(event["rate_limit_info"])
+                info = event["rate_limit_info"]
+                self.store.note_utilization(job.id, **window_utilization(info))
+                self._note_rate_limit(info)
 
         ticket = None
         if self.approvals is not None:
@@ -440,7 +473,9 @@ class Worker:
             finish = Finish(status="FAILED", reason=f"internal error: {type(exc).__name__}")
             finished, chain = self.store.finish_job(job.id, finish)
             await self.notifier.send(
-                f"⛔ {job_label(job)} failed — {finish.reason}" + self._follow_up(finished, chain),
+                f"⛔ {job_label(job)} failed — {finish.reason}"
+                + usage_suffix(finished)
+                + self._follow_up(finished, chain),
                 buttons=outcome_buttons(finished, chain),
             )
             return
@@ -460,6 +495,7 @@ class Worker:
             duration_ms=outcome.wall_ms,
             cost_usd=outcome.cost_usd,
             session_started=outcome.session_started,
+            **{name: getattr(outcome, name) for name in TOKEN_FIELDS},
         )
 
     async def _retry(self, current: Current, outcome: RunOutcome, plan: Plan) -> None:
@@ -572,6 +608,7 @@ class Worker:
             spec.project_dir,
             follow_up=follow_up.strip("\n") or None,
             next_up=self._next_up(finished, chain),
+            usage=usage_line(finished),
         )
         if outcome.resume_lost and had_answers:
             text = (

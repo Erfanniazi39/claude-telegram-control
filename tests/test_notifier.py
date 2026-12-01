@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
@@ -8,12 +9,14 @@ from ctc.db import NewJob, Store
 from ctc.notifier import (
     Notifier,
     Redactor,
+    format_tokens,
     outcome_message,
     resume_command,
     split_message,
     start_message,
+    usage_line,
 )
-from ctc.runner import RunOutcome, TaskResult
+from ctc.runner import TOKEN_FIELDS, RunOutcome, TaskResult
 
 TOKEN = "123456789:" + "AbC-_" * 7
 SESSION = "11111111-2222-3333-4444-555555555555"
@@ -281,3 +284,60 @@ async def test_without_an_outbox_a_failed_send_is_only_logged():
     notifier = Notifier(bot, 1, redactor, sleep=nap)
     assert await notifier.send("hi") is False
     assert notifier.pending == 0 and await notifier.flush()
+
+
+def spent(**kw):
+    fields = dict.fromkeys(
+        (*TOKEN_FIELDS, "five_hour_start", "five_hour_end", "seven_day_start", "seven_day_end")
+    )
+    return SimpleNamespace(**{**fields, **kw})
+
+
+def test_format_tokens_is_compact():
+    values = (0, 950, 1_000, 21_400, 999_499, 999_500, 1_840_000)
+    assert [format_tokens(v) for v in values] == [
+        "0", "950", "1k", "21k", "999k", "1.00M", "1.84M"
+    ]  # fmt: skip
+
+
+def test_usage_line_in_full():
+    job = spent(
+        input_tokens=21_000,
+        output_tokens=38_000,
+        cache_creation_input_tokens=80_000,
+        cache_read_input_tokens=1_701_000,
+        five_hour_start=0.20,
+        five_hour_end=0.26,
+        seven_day_start=0.05,
+        seven_day_end=0.06,
+    )
+    assert usage_line(job) == (
+        "📊 1.84M tokens (in 21k · out 38k · cache 1.78M) · 5-hour +6% · 7-day +1%"
+    )
+
+
+def test_usage_line_leaves_out_what_is_unknown():
+    assert usage_line(spent(five_hour_start=0.1, five_hour_end=0.2)) is None
+    assert usage_line(spent(input_tokens=0, output_tokens=0)) is None
+    job = spent(output_tokens=500, five_hour_start=0.1, seven_day_end=0.2)
+    assert usage_line(job) == "📊 500 tokens (out 500)"
+
+
+def test_usage_line_says_when_a_window_reset():
+    job = spent(
+        input_tokens=5,
+        five_hour_start=0.9,
+        five_hour_end=0.03,
+        seven_day_start=0.4,
+        seven_day_end=0.4,
+    )
+    assert usage_line(job) == "📊 5 tokens (in 5) · 5-hour reset · 7-day +0%"
+
+
+def test_the_usage_line_is_on_done_review_and_blocked_messages():
+    for status, questions in (("DONE", []), ("REVIEW", ["Which?"]), ("BLOCKED", [])):
+        result = TaskResult(status=status, summary="S.", questions=questions)
+        outcome = RunOutcome(kind="result", result=result, reason="", session_id="s")
+        text = outcome_message("p", 1, outcome, Path("/x"), usage="📊 line", follow_up="hint")
+        lines = text.splitlines()
+        assert lines.index("📊 line") < lines.index("hint")

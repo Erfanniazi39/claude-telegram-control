@@ -39,7 +39,7 @@ def run_to(store, job, status, **kw):
 
 
 def test_migrations_build_the_schema_on_an_empty_db(store, tmp_path):
-    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 3
+    assert store.schema_version() == max(v for v, _ in Store.migrations()) == 4
     tables = {
         r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
@@ -48,8 +48,51 @@ def test_migrations_build_the_schema_on_an_empty_db(store, tmp_path):
     assert store.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     store.close()
     again = Store(tmp_path / "ctc.db")  # reopening applies nothing twice
-    assert again.schema_version() == 3
+    assert again.schema_version() == 4
     again.close()
+
+
+def test_migrating_an_existing_database_keeps_its_jobs(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    for version, sql in Store.migrations():
+        if version <= 3:
+            conn.executescript(f"{sql}\nPRAGMA user_version = {version};")
+    conn.execute(
+        "INSERT INTO chains (project, command, created_at, updated_at) VALUES ('p', 'run', 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO jobs (chain_id, position, project, task_no, model, effort, prompt,"
+        " session_id, cost_usd, created_at, updated_at)"
+        " VALUES (1, 0, 'p', '01', 'sonnet', 'low', 'run task 01', 's', 0.5, 1, 1)"
+    )
+    conn.commit()
+    conn.close()
+    store = Store(path)
+    job = store.job(1)
+    assert store.schema_version() == 4
+    assert (job.cost_usd, job.input_tokens, job.five_hour_start) == (0.5, None, None)
+    store.close()
+
+
+def test_tokens_and_utilization_add_up_over_launches(store):
+    _, (job,) = store.add_chain("p", "run p 1", jobs(1))
+    store.start_job(job.id)
+    store.note_utilization(job.id, five_hour=0.2, seven_day=0.05)
+    first = Finish(status="RETRY_WAIT", input_tokens=10, output_tokens=20)
+    waiting = store.wait_job(
+        job.id, "RETRY_WAIT", 0, reason="x", next_prompt="y", finish=first, attempt=True
+    )
+    assert (waiting.input_tokens, waiting.cache_read_input_tokens) == (10, None)
+    store.start_job(job.id)
+    store.note_utilization(job.id, five_hour=0.26)  # no 7-day figure: the last one stays
+    done, _ = store.finish_job(
+        job.id, Finish(status="DONE", input_tokens=5, cache_read_input_tokens=7)
+    )
+    assert (done.input_tokens, done.output_tokens) == (15, 20)
+    assert (done.cache_creation_input_tokens, done.cache_read_input_tokens) == (None, 7)
+    assert (done.five_hour_start, done.five_hour_end) == (0.2, 0.26)
+    assert (done.seven_day_start, done.seven_day_end) == (0.05, 0.05)
 
 
 def test_schema_rejects_bad_states_and_two_running_jobs(store):

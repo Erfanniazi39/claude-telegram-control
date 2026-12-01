@@ -22,6 +22,13 @@ import subprocess
 import sys
 import time
 
+USAGE = {
+    "input_tokens": 1_000,
+    "output_tokens": 2_000,
+    "cache_creation_input_tokens": 3_000,
+    "cache_read_input_tokens": 94_000,
+}
+
 
 def emit(obj: dict) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -95,6 +102,7 @@ def result(argv: list[str], **kw) -> None:
         "duration_ms": 1234,
         "total_cost_usd": 0.01,
         "permission_denials": [],
+        "usage": USAGE,
     }
     base.update(kw)
     emit(base)
@@ -192,6 +200,12 @@ def main() -> int:
     if scenario in ("done", "no_conversation", "usage_warning"):
         tool_use("Bash", {"command": "uv run pytest"})
         structured(argv, ok("DONE"))
+    elif scenario == "two_results":  # a background subagent: one result line per part
+        structured(argv, ok("DONE"))
+        rate_limit(utilization=0.26)
+        structured(argv, ok("DONE"))
+    elif scenario == "no_usage":
+        structured(argv, ok("DONE"), usage=None)
     elif scenario == "custom":
         structured(argv, custom or ok("DONE"))
     elif scenario == "review":

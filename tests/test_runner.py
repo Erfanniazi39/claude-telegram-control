@@ -405,3 +405,26 @@ def test_default_spec_carries_the_hard_deny_rules(make_spec):
     argv = build_argv(make_spec(), prompt="hi", resume=False)
     rules = argv[argv.index("--disallowedTools") + 1 :]
     assert "Read(~/.ssh/**)" in rules and "Read(**/.env)" in rules
+
+
+# --- token usage (task 15) ----------------------------------------------------------------------
+
+
+def tokens(outcome):
+    return [getattr(outcome, name) for name in runner.TOKEN_FIELDS]
+
+
+async def test_usage_is_read_from_the_result(make_spec, scenario):
+    scenario("done")
+    assert tokens(await run_task(make_spec())) == [1_000, 2_000, 3_000, 94_000]
+
+
+async def test_usage_of_several_result_lines_is_added_up(make_spec, scenario):
+    scenario("two_results")
+    assert tokens(await run_task(make_spec())) == [2_000, 4_000, 6_000, 188_000]
+
+
+async def test_missing_usage_is_none(make_spec, scenario):
+    scenario("no_usage")
+    outcome = await run_task(make_spec())
+    assert outcome.kind == "result" and tokens(outcome) == [None] * 4

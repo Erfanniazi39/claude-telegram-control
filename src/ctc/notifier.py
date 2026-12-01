@@ -27,7 +27,8 @@ from telegram import (
 )
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
-from ctc.runner import RunOutcome, redact
+from ctc.db import Job
+from ctc.runner import TOKEN_FIELDS, RunOutcome, redact
 
 log = logging.getLogger("ctc.notifier")
 
@@ -175,6 +176,54 @@ def resume_command(project_dir: Path, session_id: str) -> str:
     return f"cd {folder} && claude --resume {session_id}"
 
 
+def format_tokens(count: int) -> str:
+    """950 → "950", 21_400 → "21k", 1_840_000 → "1.84M"."""
+    if count < 1000:
+        return str(count)
+    if count < 999_500:
+        return f"{round(count / 1000)}k"
+    return f"{count / 1_000_000:.2f}M"
+
+
+def total_tokens(job: Job) -> int | None:
+    """Input + output + cache write + cache read; None when none of them is known."""
+    known = [v for name in TOKEN_FIELDS if (v := getattr(job, name)) is not None]
+    return sum(known) if known else None
+
+
+def _window_delta(name: str, start: float | None, end: float | None) -> str | None:
+    if start is None or end is None:
+        return None
+    delta = round((end - start) * 100)
+    return f"{name} reset" if delta < 0 else f"{name} +{delta}%"
+
+
+def usage_line(job: Job) -> str | None:
+    """The 📊 line under ✅ ❓ ⛔: the job's tokens over all launches and how far the usage windows
+    moved. Unknown parts are left out; without token counts there is no line."""
+    total = total_tokens(job)
+    if not total:
+        return None
+    cache = [
+        v for v in (job.cache_creation_input_tokens, job.cache_read_input_tokens) if v is not None
+    ]
+    split = [
+        f"{label} {format_tokens(value)}"
+        for label, value in (
+            ("in", job.input_tokens),
+            ("out", job.output_tokens),
+            ("cache", sum(cache) if cache else None),
+        )
+        if value is not None
+    ]
+    parts = [
+        f"📊 {format_tokens(total)} tokens ({' · '.join(split)})",
+        _window_delta("5-hour", job.five_hour_start, job.five_hour_end),
+        _window_delta("7-day", job.seven_day_start, job.seven_day_end),
+    ]
+    return " · ".join(p for p in parts if p)
+
+
 def _denials(outcome: RunOutcome) -> str:
     seen: list[str] = []
     for denial in outcome.permission_denials:
@@ -224,9 +273,11 @@ def outcome_message(
     *,
     follow_up: str | None = None,
     next_up: str | None = None,
+    usage: str | None = None,
 ) -> str:
     """`follow_up`: how to go on (chain hints from the worker); replaces the single-run hints.
-    `next_up`: the chain's next task for ✅, e.g. "02 (Haiku · low)"."""
+    `next_up`: the chain's next task for ✅, e.g. "02 (Haiku · low)".
+    `usage`: the job's 📊 line (`usage_line`), not shown on a usage-limit message."""
     label = task_label(project, task)
     result = outcome.result if outcome.kind == "result" else None
     duration = format_duration(outcome.wall_ms / 1000) if outcome.wall_ms is not None else None
@@ -237,6 +288,7 @@ def outcome_message(
     )
     again = f"run {project} {task}"
     tail = f"\n{follow_up}" if follow_up else ""
+    spent = f"\n{usage}" if usage else ""
 
     if result and result.status == "DONE":
         parts = [f"✅ {label} done — {result.summary}"]
@@ -248,11 +300,11 @@ def outcome_message(
             parts.append(duration)
         if next_up:
             parts.append(f"next: {next_up}")
-        return " · ".join(parts) + _denials(outcome) + tail
+        return " · ".join(parts) + spent + _denials(outcome) + tail
 
     if result and result.status == "REVIEW":
         lines = review_lines(project, task, result.summary, result.questions)
-        return "\n".join(lines) + tail + on_pc + _denials(outcome)
+        return "\n".join(lines) + spent + tail + on_pc + _denials(outcome)
 
     if outcome.kind == "usage_limit":
         reset = f", resets {format_clock(outcome.reset_at, now)}" if outcome.reset_at else ""
@@ -276,7 +328,7 @@ def outcome_message(
         head = f"⛔ {label} failed — {outcome.reason}"
     if duration:
         head += f" · {duration}"
-    return head + tail + on_pc + _denials(outcome)
+    return head + spent + tail + on_pc + _denials(outcome)
 
 
 # --- sending ------------------------------------------------------------------------------------

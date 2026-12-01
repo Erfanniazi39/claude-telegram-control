@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ctc.db import Finish, Job
-from ctc.runner import RunOutcome
+from ctc.runner import TOKEN_FIELDS, RunOutcome
 
 DEFAULT_BACKOFF_MINUTES = "2,10,30"
 LIMIT_MARGIN_S = 120  # after the reported reset time, before trying again
@@ -79,6 +79,7 @@ def finish_from(outcome: RunOutcome) -> tuple[Finish, str | None]:
         "duration_ms": outcome.wall_ms,
         "cost_usd": outcome.cost_usd,
         "session_started": outcome.session_started,
+        **{name: getattr(outcome, name) for name in TOKEN_FIELDS},
     }
     result = outcome.result
     if outcome.kind == "result" and result is not None:

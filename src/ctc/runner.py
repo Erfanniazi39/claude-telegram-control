@@ -39,6 +39,13 @@ DEFAULT_MAX_TURNS = 300
 DEFAULT_PERMISSION_MODE = "acceptEdits"
 # After the claude process exits, how long to wait for its pipes to close before killing leftovers.
 DRAIN_TIMEOUT_S = 5.0
+# The token counts CTC keeps from a result line's `usage` (the same names in the database).
+TOKEN_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
 
 OutcomeKind = Literal[
     "result", "transient", "usage_limit", "task_failure", "config_error", "cancelled", "timeout"
@@ -135,6 +142,11 @@ class RunOutcome:
     num_turns: int | None = None
     duration_ms: int | None = None
     cost_usd: float | None = None
+    # `usage` summed over the launch's result lines (None = not reported). Excludes subagents.
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
     # Extras for the worker (06/08):
     hold: bool = False  # config error that needs the global hold + alert (auth, missing binary)
     session_started: bool = False  # system/init seen → later launches use --resume
@@ -271,6 +283,7 @@ def child_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
 class _Raw:
     exit_code: int | None = None
     result_line: dict | None = None
+    tokens: dict[str, int] = field(default_factory=dict)
     rate_limits: list[dict] = field(default_factory=list)
     session_started: bool = False
     model: str | None = None
@@ -311,11 +324,23 @@ def _handle_line(raw: _Raw, line: bytes, on_event: EventCallback | None) -> None
             raw.rate_limits.append(info)
     elif kind == "result":
         raw.result_line = obj
+        _add_usage(raw.tokens, obj.get("usage"))
     if on_event is not None:
         try:
             on_event(obj)
         except Exception:  # a broken callback must not break the run
             log.exception("on_event callback failed")
+
+
+def _add_usage(totals: dict[str, int], usage: Any) -> None:
+    """A launch can print several result lines (e.g. after a background subagent), each with the
+    `usage` of its own part only (docs/cli-findings.md §1), so they are added up."""
+    if not isinstance(usage, dict):
+        return
+    for name in TOKEN_FIELDS:
+        value = usage.get(name)
+        if type(value) is int and value >= 0:
+            totals[name] = totals.get(name, 0) + value
 
 
 def describe_tool(block: dict) -> str:
@@ -535,6 +560,7 @@ def classify(raw: _Raw, spec: RunSpec, now_s: float | None = None) -> RunOutcome
         rate_limits=raw.rate_limits,
         last_tool=raw.last_tool,
         raw_result=res,
+        **raw.tokens,
     )
     if res is not None:
         denials = res.get("permission_denials")

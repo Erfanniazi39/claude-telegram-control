@@ -12,3 +12,7 @@
 
 **D50 · 2026-12-01 · `acceptEdits` stays the default permission mode** (owner, closes the task 02 question)
 - Runs may create and edit files inside the project folder without asking; everything else outside the allowlist goes to 🔐 buttons, and the hard deny list (D42) always applies. Why: tasks write dozens of files, so per-edit approval would stall chains; every change lands in a git commit and can be reverted. Alternative: `manual` for all projects (still available per project via `permission_mode: manual`).
+
+**D51 · 2026-12-01 · What the 📊 token line counts** (task 15)
+- Tokens = the result lines' `usage`, summed over every result line and launch; subagent tokens are not included. Why: `usage` is the only per-launch figure. Alternative: `modelUsage` (includes subagents) is a running total that carries over `--resume`, and when it restarts is unknown.
+- Usage deltas: the first and latest `rate_limit_event` utilization the job saw, written as they arrive. They measure the account's windows, so other use in that time counts too.
