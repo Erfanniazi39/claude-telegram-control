@@ -21,7 +21,7 @@ DEFAULT_EFFORT = "medium"
 PERMISSION_MODES = ("acceptEdits", "manual")
 _KEYS = frozenset(
     "name path aliases default_model default_effort timeout_minutes max_turns "
-    "permission_mode allowed_tools".split()
+    "permission_mode allowed_tools emoji".split()
 )
 _RENAMED = {"model": "default_model", "effort": "default_effort"}
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,40}")
@@ -32,6 +32,10 @@ _HEADING = re.compile(r" {0,3}#{1,6}\s+(.*)")
 _FENCE = re.compile(r" {0,3}(```|~~~)")
 _SEPARATOR_CELL = re.compile(r":?-+:?")
 _EMPTY = frozenset({"", "-", "–", "—", "none"})
+# The optional Status column mirrors the project's tracker (D46).
+STATUSES = ("todo", "in progress", "review", "done", "blocked")
+_PHASE = re.compile(r"(P[0-9]{1,3}):")
+EMOJI_MAX = 8  # characters: one emoji, including joined sequences
 _REQUIRED_COLUMNS = {"#": "#", "task": "Task", "model": "Model", "effort": "Effort"}
 
 
@@ -54,6 +58,7 @@ class Project:
     max_turns: int = DEFAULT_MAX_TURNS
     permission_mode: str = DEFAULT_PERMISSION_MODE
     allowed_tools: list[str] = field(default_factory=list)
+    emoji: str = ""  # shown on the project's button
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,15 @@ class Task:
     advisor: str | None = None
     prompt_id: str | None = None
     depends: tuple[int, ...] = ()
+    status: str | None = None  # one of STATUSES
+    bad_status: str | None = None  # an unknown Status cell, ignored but reported
+    has_status: bool = False  # the table has a Status column
+
+    @property
+    def phase(self) -> str:
+        """`P2` for a title like "P2: Job queue", else ""."""
+        match = _PHASE.match(self.title)
+        return match.group(1) if match else ""
 
     def model_for(self, project: Project) -> str:
         return self.model or project.default_model
@@ -145,6 +159,11 @@ def _parse_project(entry: object, number: int) -> Project:
     ):
         raise bad("allowed_tools")
 
+    emoji = entry.get("emoji") or ""
+    # Not isprintable(): joined emoji contain U+200D.
+    if not isinstance(emoji, str) or len(emoji) > EMOJI_MAX or len(emoji.split()) > 1:
+        raise bad("emoji")
+
     return Project(
         name=name,
         path=path,
@@ -155,6 +174,7 @@ def _parse_project(entry: object, number: int) -> Project:
         max_turns=max_turns,
         permission_mode=mode,
         allowed_tools=list(tools),
+        emoji=emoji.strip(),
     )
 
 
@@ -328,6 +348,12 @@ def _parse_row(values: dict[str, str], line: int) -> Task:
             raise bad("invalid Depends", raw)
         depends = tuple(int(n) for n in re.findall(r"\d+", raw))
 
+    status = bad_status = None
+    if raw := optional("status"):
+        status = " ".join(raw.lower().split())
+        if status not in STATUSES:
+            status, bad_status = None, raw[:40]
+
     return Task(
         number=int(number),
         title=title,
@@ -336,6 +362,9 @@ def _parse_row(values: dict[str, str], line: int) -> Task:
         advisor=optional("advisor"),
         prompt_id=optional("prompt id"),
         depends=depends,
+        status=status,
+        bad_status=bad_status,
+        has_status="status" in values,
     )
 
 

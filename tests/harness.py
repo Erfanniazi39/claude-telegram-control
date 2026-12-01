@@ -14,6 +14,7 @@ from ctc.bot import build_application
 from ctc.config import Settings
 from ctc.db import DB_FILE, Store
 from ctc.notifier import Redactor
+from ctc.runner import RunOutcome, TaskResult
 
 FAKE = Path(__file__).with_name("fake_claude.py")
 TOKEN = "123456:" + "x" * 35
@@ -29,10 +30,18 @@ class FakeRequest(BaseRequest):
         self.markups: dict[int, dict] = {}  # message id → inline keyboard
         self.edits: list[tuple[int, str]] = []  # (message id, new text)
         self.toasts: list[str] = []  # answerCallbackQuery texts
+        self.commands: list[dict] = []  # setMyCommands
 
     @property
     def read_timeout(self):
         return 1
+
+    def _keep_markup(self, message_id: int, markup) -> None:
+        """The message's current buttons; none removes them."""
+        if markup is None:
+            self.markups.pop(message_id, None)
+        else:
+            self.markups[message_id] = json.loads(markup) if isinstance(markup, str) else markup
 
     async def initialize(self):
         pass
@@ -53,16 +62,24 @@ class FakeRequest(BaseRequest):
             self.sent.append(params["text"])
             chat = {"id": OWNER, "type": "private"}
             self.count += 1
-            if "reply_markup" in params:
-                markup = params["reply_markup"]
-                self.markups[self.count] = json.loads(markup) if isinstance(markup, str) else markup
+            self._keep_markup(self.count, params.get("reply_markup"))
             result = {"message_id": self.count, "date": 0, "chat": chat, "text": "x"}
         elif url.endswith("/editMessageText"):
             params = request_data.parameters
-            assert params["chat_id"] == OWNER and "reply_markup" not in params
+            assert params["chat_id"] == OWNER
             self.edits.append((params["message_id"], params["text"]))
+            self._keep_markup(params["message_id"], params.get("reply_markup"))
             chat = {"id": OWNER, "type": "private"}
             result = {"message_id": params["message_id"], "date": 0, "chat": chat, "text": "x"}
+        elif url.endswith("/editMessageReplyMarkup"):
+            params = request_data.parameters
+            assert params["chat_id"] == OWNER
+            self._keep_markup(params["message_id"], params.get("reply_markup"))
+            result = True
+        elif url.endswith("/setMyCommands"):
+            commands = request_data.parameters["commands"]
+            self.commands = json.loads(commands) if isinstance(commands, str) else commands
+            result = True
         elif url.endswith("/answerCallbackQuery"):
             self.toasts.append(request_data.parameters.get("text", ""))
             result = True
@@ -137,13 +154,26 @@ class Harness:
         )
         await self.app.process_update(update)
 
+    def buttons(self, message_id: int) -> dict[str, str]:
+        """{label: callback data} of a message's inline buttons now."""
+        rows = self.request.markups.get(message_id, {}).get("inline_keyboard", [])
+        return {b["text"]: b["callback_data"] for row in rows for b in row}
+
+    def permission_buttons(self) -> list[int]:
+        """Ids of the messages that carry 🔐 buttons."""
+        return [
+            m
+            for m in self.request.markups
+            if any(d.startswith("perm:") for d in self.buttons(m).values())
+        ]
+
     async def permission_request(self, timeout: float = 20) -> tuple[int, str, dict[str, str]]:
         """Wait for a 🔐 message with buttons: (message id, text, {button label: data})."""
 
         async def wait():
-            while not self.request.markups:
+            while not self.permission_buttons():
                 await asyncio.sleep(0.01)
-            message_id = max(self.request.markups)
+            message_id = max(self.permission_buttons())
             rows = self.request.markups[message_id]["inline_keyboard"]
             buttons = {b["text"]: b["callback_data"] for row in rows for b in row}
             offset = self.request.count - message_id
@@ -209,6 +239,37 @@ def arg(argv: list[str], flag: str) -> str | None:
 
 async def no_sleep(_seconds):
     pass
+
+
+@pytest.fixture
+def blocking_run():
+    """A runner that waits until the test releases it (or the job is cancelled)."""
+    release = asyncio.Event()
+    specs = []
+
+    async def run(spec, *, cancel=None, on_event=None, **kwargs):
+        specs.append(spec)
+        on_event(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]
+                },
+            }
+        )
+        waiters = [asyncio.ensure_future(release.wait()), asyncio.ensure_future(cancel.wait())]
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        for waiter in waiters:
+            waiter.cancel()
+        if cancel.is_set():
+            return RunOutcome(
+                kind="cancelled", result=None, reason="cancelled", session_id=spec.session_id
+            )
+        result = TaskResult(status="DONE", summary="ok")
+        return RunOutcome(kind="result", result=result, reason="ok", session_id=spec.session_id)
+
+    run.release, run.specs = release, specs
+    return run
 
 
 @pytest.fixture

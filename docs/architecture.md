@@ -516,6 +516,7 @@ Only messages from `ALLOWED_USER_ID` in a private chat are handled; everything e
 | `projects` · `tasks <p>` | List projects / a project's task table | 05 |
 | `questions` | Everything waiting for the owner's input | 07 |
 | `answer <p> N: …` or reply to the ❓ message | Answer, then the task resumes and the chain continues | 07 |
+| `menu` · `/start` | Button menus (below) | 13 |
 | `skip <p> N` | Leave a paused (REVIEW, BLOCKED, FAILED or INTERRUPTED) task and continue the chain | 07 |
 | `digest` · `digest off\|on\|HH:MM` | Daily summary now / schedule it | 11 |
 
@@ -526,10 +527,41 @@ Change from the protocol note: `skip` also works for BLOCKED and FAILED tasks, n
 task must exist in the table. One command = one chain. The bot answers `📥 Chain 4: nba 03 → 04 → 05` for
 chains, or when the job has to wait; otherwise ▶️ follows at once.
 
-`next <p>` (D29): the first task in table order after the last task whose newest CTC job is `DONE`,
-skipping tasks that are `DONE`. With no CTC history for the project it refuses and asks for
-`run <p> N` once (it does not guess or spend a run asking the project). If that task already has an
-open job (queued, running or in a paused chain) it says so instead of queueing it twice.
+`next <p>` (D29, changed by D47): the first task in table order that is not done and whose dependencies
+are done, using the merged state below. If that task already has an open job (queued, running or in a
+paused chain) it says so. If CTC already finished it but the table's Status says otherwise, it refuses and
+asks for `run <p> N`. A table **without** a Status column keeps D29's behaviour: it looks after the last
+task whose newest CTC job is `DONE` (earlier ones count as done), and with no CTC history it refuses.
+
+**Merged task state** (`menus.Board`): CTC's live job (running, queued, waiting for retry or limit,
+review, blocked or failed in an open chain), else the table's Status (`todo` · `in progress` · `review` ·
+`done` · `blocked`; anything else is ignored with a warning in `tasks`), else done if CTC's newest job
+of the task is `DONE`, else none.
+
+### Button menus (task 13, `menus.py`)
+
+`menu`, `/start` and the reply keyboard (▶️ Run · 📊 Status · ❓ Questions · 📥 Queue; sent with 🟢 and
+`/start`) lead to: Home → project picker (open-task count, optional `emoji`) → task list (8 per page,
+phase headers from the `P<n>:` title prefix) → task card → confirm. One message is edited in place;
+menu screens have ⬅️ Back. `/` lists the commands (`setMyCommands`).
+
+Icons: ✅ done · ▶️ running · 📥 queued or waiting · ❓ review · ⛔ blocked/failed · 🔒 a dependency is
+not done · ⏭ next · ▫️ todo.
+
+- ▶️ Run next, ⛓ Run next → end, ⛓ Run from here to end, ☑️ Choose tasks (one chain, table order).
+  Automatic chains leave out done and open tasks, tasks CTC already finished, and tasks whose
+  dependencies are neither done nor earlier in the same chain (listed on the confirm screen); max 30.
+  A task the owner picks by hand may run anyway, with a warning.
+- Nothing from a menu starts without the confirm screen; ✅ Start calls the same `enqueue` as `run`.
+- Under messages: ▶️ → 📊 Status · ⏹ Cancel; ✅ (chain over) → ▶️ Run next (opens a confirm screen);
+  ❓ → ⏭ Skip; ⛔ → 🔁 Continue · ⏭ Skip · 🧹 Clear (asks first; it clears everything, like `clear`);
+  status → 🔄 Refresh. A message delayed in the outbox arrives without buttons.
+
+**Callbacks:** `m1:<verb>[:args]`, at most 64 bytes (🔐 buttons keep `perm:`). Only the owner's taps
+pass the guard. Every tap re-reads the registry and the store; a stale one answers "This is out of date"
+and refreshes the screen or removes the buttons. A confirm button carries a one-time nonce, and Start is
+refused if a task's model, effort, state or warnings changed. Message buttons name the job and the
+outcome they were made for. Nonces and ticks are in memory, so a restart makes old screens stale.
 
 ### Reply formats
 
@@ -579,13 +611,14 @@ projects:
     max_turns: 300             # --max-turns guard
     permission_mode: acceptEdits   # or manual
     allowed_tools: []          # extra --allowedTools rules, optional
+    emoji: "🏀"                # optional, shown on the project's button
 ```
 
 Each path must exist, be a git repository and contain a `CLAUDE.md`. A broken file structure fails
 every command; a bad folder or task table only marks that project (⚠️ in `projects`) (D25).
 
 Task table: the first table under a heading containing "Task table". Columns are matched by name in
-any order: `#`, `Task`, `Model`, `Effort` (required), `Advisor`, `Prompt id`, `Depends` (optional);
+any order: `#`, `Task`, `Model`, `Effort` (required), `Advisor`, `Prompt id`, `Depends`, `Status` (optional);
 others are ignored. Models normalise to `opus`/`sonnet`/`haiku`. Any bad row rejects the whole table,
 and `run` refuses a task that isn't in it.
 

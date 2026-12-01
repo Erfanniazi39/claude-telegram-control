@@ -1,11 +1,12 @@
 # Copy to ~/.config/ctc/projects.yaml and use your own paths. Re-read on every command.
 # Each path must be a git repository with a CLAUDE.md. Tasks come from the table under its
 # "Task table" heading: columns `#`, `Task`, `Model`, `Effort`, optional `Advisor`,
-# `Prompt id`, `Depends`.
+# `Prompt id`, `Depends`, `Status`.
 projects:
   - name: example
     path: /path/to/example-project
     aliases: [ex]
+    emoji: "🚀"             # optional, shown on the project's button
     default_model: sonnet    # for empty Model cells: opus|sonnet|haiku, default sonnet
     default_effort: medium   # for empty Effort cells: low|medium|high|xhigh|max, default medium
     timeout_minutes: 90

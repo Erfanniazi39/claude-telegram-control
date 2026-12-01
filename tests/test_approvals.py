@@ -329,7 +329,7 @@ async def test_hard_deny_never_shows_buttons(make_harness, short_dir, permission
     h = await make_harness(settings={"ctc_data_dir": short_dir})
     await h.say("run demo 1")
     await h.settle()
-    assert h.request.markups == {}
+    assert not h.permission_buttons()
     assert h.statuses() == ["BLOCKED"] and "hard deny list" in h.sent[-1]
 
 
@@ -364,7 +364,7 @@ async def test_buttons_off_when_disabled(make_harness, short_dir, permission_env
     assert h.bot.approvals is None
     await h.say("run demo 1")
     await h.settle()
-    assert h.request.markups == {}
+    assert not h.permission_buttons()
     argv = h.launches()[0]
     assert "--permission-prompts" in argv and "--mcp-config" not in argv
     assert h.statuses() == ["BLOCKED"]  # denied automatically, as before task 10

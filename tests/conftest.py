@@ -3,7 +3,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from harness import make_harness  # noqa: F401  (fixture shared by test_bot and e2e)
+from harness import blocking_run, make_harness  # noqa: F401  (shared fixtures)
 
 
 @pytest.fixture(autouse=True)

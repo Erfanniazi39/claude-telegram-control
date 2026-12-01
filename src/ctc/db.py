@@ -286,16 +286,17 @@ class Store:
         ).fetchall()
         return {int(r["task_no"]): r["status"] for r in rows}
 
-    def open_job_for_task(self, project: str, task: int) -> Job | None:
-        """A job of this task that is queued, running or in a chain that is still open."""
-        row = self.conn.execute(
+    def live_jobs(self, project: str) -> dict[int, Job]:
+        """Per task, the job that is running, or queued, waiting or paused in a chain that is
+        still open. A running job wins, then the newest."""
+        rows = self.conn.execute(
             "SELECT j.* FROM jobs j JOIN chains c ON c.id = j.chain_id"
-            " WHERE j.project = ? AND j.task_no = ?"
-            " AND j.status NOT IN ('DONE', 'CANCELLED') AND c.status IN ('ACTIVE', 'PAUSED')"
-            " ORDER BY j.id DESC LIMIT 1",
-            (project, f"{task:02d}"),
-        ).fetchone()
-        return _row(Job, row)
+            " WHERE j.project = ? AND (j.status = 'RUNNING' OR"
+            " (j.status NOT IN ('DONE', 'CANCELLED') AND c.status IN ('ACTIVE', 'PAUSED')))"
+            " ORDER BY j.status = 'RUNNING', j.id",
+            (project,),
+        ).fetchall()
+        return {job.task: job for job in (_row(Job, r) for r in rows)}
 
     # --- picking the next job (§3) --------------------------------------------------------------
 

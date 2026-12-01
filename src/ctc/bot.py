@@ -10,12 +10,13 @@ import contextlib
 import logging
 import os
 import re
+import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
@@ -28,10 +29,11 @@ from telegram.ext import (
 )
 from telegram.request import BaseRequest, HTTPXRequest
 
+from ctc import menus
 from ctc.answers import parse_answers, question_message, questions_of, unanswered
 from ctc.approvals import CALLBACK_PREFIX, SOCKET_FILE, Approvals
 from ctc.config import Settings, env_file_path
-from ctc.db import DB_FILE, PAUSING, Job, NewJob, Store
+from ctc.db import DB_FILE, PAUSING, TIMERS, Job, NewJob, Store
 from ctc.digest import (
     DIGEST_KEY,
     day_of,
@@ -47,6 +49,7 @@ from ctc.permissions import deny_rules, protected_paths
 from ctc.registry import (
     Project,
     ProjectsError,
+    Task,
     TaskTableError,
     allowlist_ignored,
     find_project,
@@ -78,8 +81,10 @@ IGNORED_LOG_INTERVAL_S = 60.0
 SHUTDOWN_MARGIN_S = 10.0
 MAX_CHAIN = 30
 DIGEST_CHECK_S = 30.0
+MENU_MEMORY = 50  # confirm screens and tick lists remembered; older ones count as out of date
 
 HELP_TEXT = """Commands (plain text or /slash):
+menu — run and manage tasks with buttons
 ping — alive check
 help — this list
 status — current job, queue, paused chains, last results
@@ -98,6 +103,29 @@ projects — registered projects and their task counts
 tasks <project> — a project's task table"""
 
 _UNKNOWN = "Unknown command. Send help."
+_KEYBOARD_TEXT = "Buttons are ready below. Send help for the text commands."
+
+# Telegram's `/` list (setMyCommands). Commands with arguments answer with their usage.
+BOT_COMMANDS = (
+    ("menu", "Run and manage tasks with buttons"),
+    ("status", "Current job, queue and last results"),
+    ("questions", "Tasks waiting for your answers"),
+    ("queue", "Waiting jobs"),
+    ("run", "run <project> <N>"),
+    ("next", "next <project>"),
+    ("tasks", "tasks <project>"),
+    ("projects", "Registered projects"),
+    ("answer", "answer <project> <N>: <text>"),
+    ("skip", "skip <project> <N>"),
+    ("continue", "continue <chain>"),
+    ("cancel", "Kill the current job"),
+    ("stop", "Finish the current job, then hold"),
+    ("resume", "Release the hold"),
+    ("clear", "Remove waiting jobs"),
+    ("digest", "Today's summary"),
+    ("ping", "Alive check"),
+    ("help", "All commands"),
+)
 
 # --- command parsing ----------------------------------------------------------------------------
 
@@ -105,7 +133,7 @@ _UNKNOWN = "Unknown command. Send help."
 @dataclass(frozen=True)
 class Command:
     # ping | help | status | run | next | queue | clear | stop | resume | cancel | continue
-    # | projects | tasks | questions | answer | skip | digest | error
+    # | projects | tasks | questions | answer | skip | digest | start | menu | pick | error
     name: str
     project: str = ""
     tasks: tuple[int, ...] = ()
@@ -123,6 +151,7 @@ _SKIP_USAGE = "Usage: skip <project> <N>, for example: skip example 3"
 _DIGEST_USAGE = "Usage: digest, digest on, digest off or digest HH:MM"
 _NO_ARGS = ("ping", "help", "status", "projects", "queue", "clear", "stop", "resume", "cancel") + (
     "questions",
+    "menu",
 )
 # Matched on the raw message, so the answer keeps its line breaks.
 _ANSWER = re.compile(r"\s*\S+\s+(\S+)\s+#?([0-9]{1,3})(?:\s*:|(?=\s))(.*)", re.S)
@@ -151,6 +180,8 @@ def parse_tasks(text: str) -> tuple[int, ...] | str:
 
 
 def parse_command(text: str) -> Command:
+    if name := menus.KEYBOARD_COMMANDS.get(text.strip()):
+        return Command(name)
     words = text.split()
     unknown = Command("error", error=_UNKNOWN)
     if not words:
@@ -160,7 +191,7 @@ def parse_command(text: str) -> Command:
         verb = verb[1:].split("@", 1)[0]
     args = words[1:]
     if verb == "start":  # Telegram sends /start (sometimes with a payload) on first contact
-        return Command("help")
+        return Command("start")
     if verb in _NO_ARGS and not args:
         return Command(verb)
     if verb == "digest":
@@ -215,6 +246,35 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+@dataclass(frozen=True)
+class Confirm:
+    """A confirm screen waiting for its tap. Used once; forgotten after a restart."""
+
+    message_id: int
+    project: str = ""  # "" = the clear confirmation
+    numbers: tuple[int, ...] = ()
+    shown: tuple = ()  # `_as_shown` when the screen was made
+    back: str = ""
+    job: tuple[int, int] = (0, 0)  # clear: (job id, finished_at) it was asked from
+
+
+def _remember(memory: dict, key: object, value: object) -> None:
+    memory.pop(key, None)
+    memory[key] = value
+    while len(memory) > MENU_MEMORY:
+        del memory[next(iter(memory))]
+
+
+def _as_shown(project: Project, board: menus.Board, numbers: list[int]) -> tuple:
+    """What a confirm screen says about its tasks; Start is refused if any of it changed."""
+    views = [board.view(n) for n in numbers]
+    rows = tuple(
+        (v.task.model_for(project), v.task.effort_for(project), v.state, v.stale_done)
+        for v in views
+    )
+    return rows, tuple(board.warnings(numbers))
+
+
 class CtcBot:
     def __init__(
         self,
@@ -253,6 +313,10 @@ class CtcBot:
         self._digest_task: asyncio.Task | None = None
         self._beat_task: asyncio.Task | None = None
         self.heartbeat: Heartbeat | None = None
+        self._confirms: dict[str, Confirm] = {}
+        self._used: dict[str, str] = {}  # nonce → the toast for a second tap
+        self._chosen: dict[tuple[int, str], set[int]] = {}  # (message id, project) → ticks
+        self._commands_task: asyncio.Task | None = None
 
     def register(self, app: Application) -> None:
         # Group -1 runs before every other handler and sees every update type.
@@ -260,6 +324,7 @@ class CtcBot:
         # New messages only: editing an old `run` message must not run it again.
         app.add_handler(MessageHandler(filters.TEXT & filters.UpdateType.MESSAGE, self.on_message))
         app.add_handler(CallbackQueryHandler(self.on_callback, pattern=rf"^{CALLBACK_PREFIX}:"))
+        app.add_handler(CallbackQueryHandler(self.on_menu, pattern=menus.CALLBACK_PATTERN))
         app.add_error_handler(self.on_error)
 
     # --- lifecycle ------------------------------------------------------------------------------
@@ -308,7 +373,7 @@ class CtcBot:
         if self.worker.held:
             text += f"\n⏸️ Queue held: {self.worker.held}. Send resume when ready."
         if announce == "hello":
-            await self.notifier.send(text)
+            await self.notifier.send(text, keyboard=menus.KEYBOARD)
         else:  # crash loop: one warning, then quiet. A job given up on is still reported.
             log.warning("restart %d within the window", len(starts["times"]))
             lines = [line for line in text.splitlines() if line.startswith("⛔")]
@@ -327,11 +392,19 @@ class CtcBot:
         self.notifier.start()
         self.worker.start()
         self._digest_task = asyncio.create_task(self._digest_loop(), name="ctc-digest")
+        if app is not None:  # in the background: Telegram being slow must not delay the worker
+            self._commands_task = asyncio.create_task(self._set_commands(app), name="ctc-commands")
         if self.heartbeat is None and (interval := watchdog_interval()):
             self.heartbeat = Heartbeat(interval)
             self.heartbeat.start()
         if self.heartbeat is not None:
             self._beat_task = asyncio.create_task(self._beat_loop(), name="ctc-heartbeat")
+
+    async def _set_commands(self, app: Application) -> None:
+        try:
+            await app.bot.set_my_commands([BotCommand(c, d) for c, d in BOT_COMMANDS])
+        except TelegramError as exc:
+            log.warning("setMyCommands failed: %s", type(exc).__name__)
 
     async def _beat_loop(self) -> None:
         """Runs on the event loop: no beats if the loop hangs or the worker has died."""
@@ -341,8 +414,9 @@ class CtcBot:
         log.error("worker loop ended; the watchdog will restart the bot")
 
     async def stop_timers(self) -> None:
-        tasks = [t for t in (self._digest_task, self._beat_task) if t is not None]
-        self._digest_task = self._beat_task = None
+        timers = (self._digest_task, self._beat_task, self._commands_task)
+        tasks = [t for t in timers if t is not None]
+        self._digest_task = self._beat_task = self._commands_task = None
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -471,6 +545,12 @@ class CtcBot:
             if command.name == "questions":
                 await self.send_questions()
                 return
+            if command.name == "status":
+                await self.notifier.send(self.status_text(), buttons=menus.REFRESH_ROWS)
+                return
+            if command.name in ("start", "menu", "pick"):
+                await self.send_menu(command.name)
+                return
             reply = self.handle(command, " ".join(message.text.split()))
         if reply:
             await self.notifier.send(reply)
@@ -482,8 +562,6 @@ class CtcBot:
             return "pong 🟢"
         if name == "help":
             return HELP_TEXT
-        if name == "status":
-            return self.status_text()
         if name == "digest":
             return self.digest_command(command.body)
         if name == "projects":
@@ -579,6 +657,7 @@ class CtcBot:
             f"{t.model_for(project).capitalize()}·{t.effort_for(project)}"
             for t in tasks
         )
+        lines.extend(menus.status_warnings(tasks))
         return "\n".join(lines)
 
     # --- queueing -------------------------------------------------------------------------------
@@ -631,7 +710,7 @@ class CtcBot:
         return "\n".join(lines) or None
 
     def enqueue_next(self, name: str, text: str) -> str | None:
-        """`next`: the first task after the last one CTC saw finish DONE (D29)."""
+        """`next`: the first task not done whose dependencies are done (D29, D47)."""
         project = self.resolve_project(name)
         if isinstance(project, str):
             return project
@@ -639,25 +718,36 @@ class CtcBot:
             tasks = load_tasks(project)
         except TaskTableError as exc:
             return f"⛔ {project.name}: {exc}"
-        latest = self.store.latest_status_by_task(project.name)
-        if not latest:
-            return (
-                f"⛔ CTC hasn't run any task of {project.name} yet, so it can't tell which one is"
-                f" next. Start with: run {project.name} <N>"
-            )
-        done = {n for n, status in latest.items() if status == "DONE"}
-        last_done = max((i for i, t in enumerate(tasks) if t.number in done), default=-1)
-        candidate = next((t for t in tasks[last_done + 1 :] if t.number not in done), None)
+        board = self._board(project, tasks)
+        candidate = board.next()
         if candidate is None:
-            return f"✅ {project.name}: every task after the last finished one is done."
-        open_job = self.store.open_job_for_task(project.name, candidate.number)
-        if open_job is not None:
-            hint = f" Send: continue {open_job.chain_id}" if open_job.status in PAUSING else ""
+            return board.no_next(project.name)
+        if candidate.live is not None:
+            return self._already(candidate.live)
+        if candidate.stale_done:
+            n = candidate.number
             return (
-                f"⏳ {job_label(open_job)} is already {open_job.status.lower()}"
-                f" (chain {open_job.chain_id}).{hint}"
+                f"⛔ CTC already finished {task_label(project.name, n)}, but its table says"
+                f" {candidate.state_text}. Update the Status column, or send:"
+                f" run {project.name} {n}"
             )
-        return self.enqueue(project.name, (candidate.number,), text)
+        reply = self.enqueue(project.name, (candidate.number,), text)
+        if candidate.state in ("in progress", "review", "blocked"):
+            warning = "\n".join(board.warnings([candidate.number]))
+            reply = f"{warning}\n{reply}" if reply else warning
+        return reply
+
+    def _board(self, project: Project, tasks: list[Task]) -> menus.Board:
+        return menus.Board(
+            tasks,
+            self.store.live_jobs(project.name),
+            self.store.latest_status_by_task(project.name),
+        )
+
+    @staticmethod
+    def _already(job: Job) -> str:
+        hint = f" Send: continue {job.chain_id}" if job.status in PAUSING else ""
+        return f"⏳ {job_label(job)} is already {job.status.lower()} (chain {job.chain_id}).{hint}"
 
     def clear(self) -> str:
         jobs, chains = self.store.clear()
@@ -698,8 +788,11 @@ class CtcBot:
         timers = self.store.timer_jobs()
         if not timers:
             return "Nothing is running."
-        what = "retry" if timers[0].status == "RETRY_WAIT" else "resume after the usage limit"
-        job, chain = self.store.cancel_waiting(timers[0].id)
+        return self._cancel_waiting(timers[0])
+
+    def _cancel_waiting(self, waiting: Job) -> str:
+        what = "retry" if waiting.status == "RETRY_WAIT" else "resume after the usage limit"
+        job, chain = self.store.cancel_waiting(waiting.id)
         self.worker.wake()
         return (
             f"⛔ {job_label(job)} cancelled (it was waiting to {what})."
@@ -736,7 +829,12 @@ class CtcBot:
 
     async def ask(self, job: Job) -> None:
         """Send a job's ❓ message and remember its id, so a reply to it answers the job."""
-        ids = await self.notifier.send_tracked(question_message(job), (job.id, job.review_round))
+        chain = self.store.chain(job.chain_id)
+        ids = await self.notifier.send_tracked(
+            question_message(job),
+            (job.id, job.review_round),
+            buttons=menus.outcome_buttons(job, chain),
+        )
         self.store.record_messages(ids, job)
 
     async def send_questions(self) -> None:
@@ -814,6 +912,9 @@ class CtcBot:
         job = self.store.latest_job(project, task, PAUSING)
         if job is None or self.store.chain(job.chain_id).status != "PAUSED":
             return f"{task_label(project[:40], task)} isn't paused, so there is nothing to skip."
+        return self._skip_job(job)
+
+    def _skip_job(self, job: Job) -> str:
         job, chain = self.store.skip_job(job.id)
         self.worker.wake()
         text = f"⏭️ Skipped {job_label(job)}."
@@ -827,6 +928,335 @@ class CtcBot:
         elif waiting and (blocked := self._blocked()):
             text += f"\nIt starts later — {blocked}."
         return text
+
+    # --- button menus (task 13) -----------------------------------------------------------------
+
+    async def send_menu(self, name: str) -> None:
+        """`/start`, `menu` and the keyboard's ▶️ Run: a new menu message."""
+        if name == "start":  # one message can't carry the keyboard and inline buttons
+            await self.notifier.send(_KEYBOARD_TEXT, keyboard=menus.KEYBOARD)
+        screen = self._projects_screen() if name == "pick" else menus.home()
+        await self.notifier.send_buttons(screen.text, screen.rows)
+
+    async def _show(self, message_id: int, screen: menus.Screen) -> None:
+        await self.notifier.edit(message_id, screen.text, screen.rows)
+
+    async def _new_message(self, screen: menus.Screen) -> int | None:
+        return await self.notifier.send_buttons(screen.text, screen.rows)
+
+    async def on_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A tap on a menu button. The guard already dropped anyone but the owner."""
+        query = update.callback_query
+        if query is None:
+            return
+        toast = menus.STALE
+        try:
+            parts = (query.data or "").split(":")
+            message = query.message
+            if message is not None and len(parts) >= 2 and parts[0] == menus.VERSION:
+                toast = await self._tap(parts[1], parts[2:], message.message_id)
+        except (ValueError, IndexError):
+            log.warning("unreadable menu button")
+        except Exception:
+            toast = "Something went wrong; see the log."
+            raise
+        finally:  # always answered, or the phone's spinner hangs
+            with contextlib.suppress(TelegramError):
+                await query.answer(toast or None)
+
+    async def _tap(self, verb: str, args: list[str], message_id: int) -> str:
+        """Do one tap and return the toast ("" = none). Anything that changes the queue is
+        checked and written before the first await, so two taps can't both pass the check."""
+        if verb == "x":  # a phase header
+            return ""
+        if verb in ("h", "p", "s", "sr", "q"):
+            await self._show(message_id, self._plain_screen(verb))
+            return ""
+        if verb == "ss":
+            await self.notifier.send(self.status_text(), buttons=menus.REFRESH_ROWS)
+            return ""
+        if verb == "qs":
+            jobs = self.store.review_jobs()
+            for job in jobs:
+                await self.ask(job)
+            return "" if jobs else "No questions are waiting."
+        if verb in ("go", "no"):
+            return await self._confirm_tap(verb, args[0], message_id)
+        if verb == "cx":
+            return await self._cancel_tap(int(args[0]), message_id)
+        if verb in ("sk", "co", "cl"):
+            return await self._paused_tap(verb, int(args[0]), int(args[1]), message_id)
+        if verb in ("l", "c", "ch", "t", "cr", "n", "ne", "r", "re", "rn"):
+            return await self._project_tap(verb, args, message_id)
+        return menus.STALE
+
+    def _plain_screen(self, verb: str) -> menus.Screen:
+        home = menus.encode("h")
+        if verb == "h":
+            return menus.home()
+        if verb == "p":
+            return self._projects_screen()
+        if verb == "s":
+            return menus.with_back(self.status_text(), home, ("🔄 Refresh", menus.encode("s")))
+        if verb == "q":
+            return menus.with_back(self.queue_text(), home, ("🔄 Refresh", menus.encode("q")))
+        return menus.Screen(self.status_text(), menus.REFRESH_ROWS)
+
+    def _projects_screen(self) -> menus.Screen:
+        try:
+            projects = load_projects(self.settings.ctc_projects_file)
+        except ProjectsError as exc:
+            return menus.with_back(f"⛔ {exc}", menus.encode("h"))
+        entries = []
+        for project in projects:
+            try:
+                detail = f"{self._board(project, load_tasks(project)).open_count} open"
+            except TaskTableError:
+                detail = "⚠️"
+            entries.append((project, detail))
+        return menus.projects(entries)
+
+    async def _project_tap(self, verb: str, args: list[str], message_id: int) -> str:
+        """Every screen of one project; it is re-read on each tap."""
+        project = self.resolve_project(args[0])
+        if isinstance(project, str):
+            if verb != "rn":
+                await self._show(message_id, self._projects_screen())
+            return menus.STALE
+        try:
+            board = self._board(project, load_tasks(project))
+        except TaskTableError as exc:
+            screen = menus.with_back(f"⛔ {project.name}: {exc}", menus.encode("p"))
+            if verb == "rn":  # keep the ✅ report as it is
+                await self._new_message(screen)
+            else:
+                await self._show(message_id, screen)
+            return ""
+        name = project.name
+
+        if verb == "l":
+            await self._show(message_id, menus.task_list(name, board, int(args[1])))
+            return ""
+        if verb == "ch":
+            ticks = self._chosen.get((message_id, name), set())
+            await self._show(message_id, menus.choose(name, board, int(args[1]), ticks))
+            return ""
+        if verb == "t":
+            number, page = int(args[1]), int(args[2])
+            ticks = set(self._chosen.get((message_id, name), set()))
+            view = board.view(number)
+            toast = ""
+            if view is None:
+                toast = menus.STALE
+            elif view.live is not None:
+                toast = f"{number:02d} is {view.state_text}"
+            elif number in ticks:
+                ticks.discard(number)
+            elif len(ticks) >= MAX_CHAIN:
+                toast = f"A chain can have at most {MAX_CHAIN} tasks."
+            else:
+                ticks.add(number)
+            _remember(self._chosen, (message_id, name), ticks)
+            await self._show(message_id, menus.choose(name, board, page, ticks))
+            return toast
+        if verb == "cr":
+            ticks = self._chosen.get((message_id, name), set())
+            numbers = [v.number for v in board.views if v.number in ticks and v.live is None]
+            if not numbers or len(numbers) != int(args[1]):
+                _remember(self._chosen, (message_id, name), set(numbers))
+                await self._show(message_id, menus.choose(name, board, 0, set(numbers)))
+                return menus.STALE
+            back = menus.encode("ch", name, 0)
+            await self._ask_confirm(message_id, project, board, numbers, back)
+            return ""
+        if verb in ("c", "r", "re"):
+            view = board.view(int(args[1]))
+            if view is None or (verb != "c" and view.live is not None):
+                screen = (
+                    menus.card(project, board, view) if view else menus.task_list(name, board, 0)
+                )
+                await self._show(message_id, screen)
+                return menus.STALE
+            if verb == "c":
+                await self._show(message_id, menus.card(project, board, view))
+                return ""
+            back = menus.encode("c", name, view.number)
+            numbers, notes = [view.number], []
+            if verb == "re":  # the chosen task, then whatever can follow it
+                index = board.index(view.number)
+                numbers, notes = board.chain_from(index, MAX_CHAIN, chosen=True)
+            await self._ask_confirm(message_id, project, board, numbers, back, notes)
+            return ""
+
+        # n / ne (from the task list) and rn (under a ✅ message, which is kept)
+        back = menus.encode("l", name, 0)
+        candidate = board.next()
+        notes: list[str] = []
+        problem = ""
+        numbers: list[int] = []
+        if verb == "ne":
+            if not board.knows_nothing:
+                numbers, notes = board.chain_from(board.start, MAX_CHAIN)
+            if not numbers:
+                problem = "; ".join(notes[:5]) or board.no_next(name)
+        elif candidate is None:
+            problem = board.no_next(name)
+        elif candidate.live is not None:
+            problem = self._already(candidate.live)
+        else:
+            numbers = [candidate.number]
+        if verb == "rn":
+            await self.notifier.remove_buttons(message_id)
+            if problem:
+                await self._new_message(menus.with_back(problem, back))
+                return ""
+            sent = await self.notifier.send_buttons(f"{name}…", [[("⬅️ Back", back)]])
+            if sent is None:
+                return "Couldn't send the confirmation."
+            message_id = sent
+        elif problem:
+            await self._show(message_id, menus.with_back(problem, back))
+            return ""
+        await self._ask_confirm(message_id, project, board, numbers, back, notes)
+        return ""
+
+    async def _ask_confirm(
+        self,
+        message_id: int,
+        project: Project,
+        board: menus.Board,
+        numbers: list[int],
+        back: str,
+        notes: list[str] | None = None,
+    ) -> None:
+        nonce = secrets.token_urlsafe(9)
+        shown = _as_shown(project, board, numbers)
+        _remember(
+            self._confirms,
+            nonce,
+            Confirm(message_id, project.name, tuple(numbers), shown, back),
+        )
+        screen = menus.confirm(project, board, numbers, nonce, back, notes or [])
+        await self._show(message_id, screen)
+
+    async def _confirm_tap(self, verb: str, nonce: str, message_id: int) -> str:
+        if nonce in self._used:
+            return self._used[nonce]  # a double tap: leave the screen as the first one left it
+        confirm = self._confirms.pop(nonce, None)
+        if confirm is None or confirm.message_id != message_id:
+            await self._show(message_id, menus.home())
+            return menus.STALE
+        if confirm.project == "":
+            return await self._confirm_clear(verb, nonce, confirm)
+        if verb == "no":
+            _remember(self._used, nonce, "Cancelled")
+            await self._back_to(message_id, confirm.back)
+            return "Cancelled"
+        problem = self._changed(confirm)
+        if problem:
+            await self._show(message_id, menus.with_back(f"{menus.STALE}: {problem}", confirm.back))
+            return menus.STALE
+        _remember(self._used, nonce, "Already started")
+        self._chosen.pop((message_id, confirm.project), None)
+        listed = ",".join(str(n) for n in confirm.numbers)
+        reply = self.enqueue(confirm.project, confirm.numbers, f"run {confirm.project} {listed}")
+        if reply is None:  # ▶️ follows at once
+            reply = f"▶️ Starting {confirm.project} {menus.nn(confirm.numbers)}…"
+        back = menus.encode("l", confirm.project, 0)
+        await self._show(message_id, menus.with_back(reply, back))
+        return ""
+
+    def _changed(self, confirm: Confirm) -> str:
+        """Why what the confirm screen showed is no longer true, or ""."""
+        project = self.resolve_project(confirm.project)
+        if isinstance(project, str):
+            return "the project is gone."
+        try:
+            board = self._board(project, load_tasks(project))
+        except TaskTableError as exc:
+            return str(exc)
+        numbers = list(confirm.numbers)
+        for number in numbers:
+            view = board.view(number)
+            if view is None:
+                return f"task {number:02d} is no longer in the table."
+            if view.live is not None:
+                return f"task {number:02d} is already {view.live.status.lower()}."
+        if _as_shown(project, board, numbers) != confirm.shown:
+            return "the tasks changed (model, effort, status or dependencies)."
+        return ""
+
+    async def _back_to(self, message_id: int, back: str) -> None:
+        _, verb, *args = back.split(":")
+        await self._project_tap(verb, args, message_id)
+
+    async def _confirm_clear(self, verb: str, nonce: str, confirm: Confirm) -> str:
+        if verb == "no":
+            _remember(self._used, nonce, "Kept")
+            await self.notifier.edit(confirm.message_id, "Kept; nothing was cleared.")
+            return "Kept"
+        if self._paused_job(*confirm.job) is None:
+            await self.notifier.edit(confirm.message_id, f"{menus.STALE}; nothing was cleared.")
+            return menus.STALE
+        _remember(self._used, nonce, "Already cleared")
+        await self.notifier.edit(confirm.message_id, self.clear())
+        return ""
+
+    def _paused_job(self, job_id: int, finished_at: int) -> Job | None:
+        """The job, if its chain is still paused at the outcome a button was made for."""
+        job = self.store.job(job_id)
+        if job is None or (job.finished_at or 0) != finished_at:
+            return None
+        if self.store.chain(job.chain_id).status != "PAUSED":
+            return None
+        if job.status not in PAUSING and job.cancel_reason != "cancelled":
+            return None
+        return job
+
+    async def _paused_tap(self, verb: str, job_id: int, finished_at: int, message_id: int) -> str:
+        """⏭ Skip, 🔁 Continue and 🧹 Clear under a ❓ or ⛔ message."""
+        job = self._paused_job(job_id, finished_at)
+        if job is None or (verb == "sk" and job.status not in PAUSING):
+            await self.notifier.remove_buttons(message_id)
+            return menus.STALE
+        if verb == "cl":
+            nonce = secrets.token_urlsafe(9)
+            waiting = len(self.store.waiting_jobs())
+            text = (
+                f"🧹 Clear removes {_plural(waiting, 'waiting job')} and closes every open chain,"
+                " not only this one. Sure?"
+            )
+            rows = [
+                [("✅ Clear", menus.encode("go", nonce)), ("✖ Keep", menus.encode("no", nonce))]
+            ]
+            sent = await self.notifier.send_buttons(text, rows)
+            if sent is not None:
+                _remember(self._confirms, nonce, Confirm(sent, job=(job_id, finished_at)))
+            return ""
+        if verb == "sk":
+            reply = self._skip_job(job)
+        else:
+            reply = self.continue_chain(job.chain_id)
+        await self.notifier.remove_buttons(message_id)
+        if reply:
+            await self.notifier.send(reply)
+        return "Skipped" if verb == "sk" else "Continuing"
+
+    async def _cancel_tap(self, job_id: int, message_id: int) -> str:
+        """⏹ Cancel under a ▶️ message: only ever cancels that job."""
+        current = self.worker.current
+        if current is not None and current.job.id == job_id:
+            self.worker.cancel_current()
+            await self.notifier.remove_buttons(message_id)
+            return f"Cancelling {current.label}…"
+        job = self.store.job(job_id)
+        if job is not None and job.status in TIMERS:
+            reply = self._cancel_waiting(job)
+            await self.notifier.remove_buttons(message_id)
+            await self.notifier.send(reply)
+            return "Cancelled"
+        await self.notifier.remove_buttons(message_id)
+        return menus.STALE
 
     # --- status ---------------------------------------------------------------------------------
 

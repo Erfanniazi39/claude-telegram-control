@@ -246,16 +246,16 @@ def test_outbox_keeps_order_maps_questions_and_caps_its_size(store):
     assert store.outbox_entries(1)[0].text == "5"  # the oldest were dropped
 
 
-def test_latest_status_and_open_job_per_task(store):
+def test_latest_status_and_live_job_per_task(store):
     _, (a1,) = store.add_chain("p", "run p 1", jobs(1))
     run_to(store, a1, "FAILED")
     _, (b1, b2) = store.add_chain("p", "run p 1-2", jobs(1, 2))
     run_to(store, b1, "DONE")
     assert store.latest_status_by_task("p") == {1: "DONE", 2: "QUEUED"}
-    assert store.open_job_for_task("p", 2).id == b2.id
-    assert store.open_job_for_task("p", 1).id == a1.id  # FAILED in a paused chain
+    assert store.live_jobs("p")[2].id == b2.id
+    assert store.live_jobs("p")[1].id == a1.id  # FAILED in a paused chain
     store.clear()
-    assert store.open_job_for_task("p", 1) is None
+    assert store.live_jobs("p") == {}
 
 
 def test_kv_round_trip(store):

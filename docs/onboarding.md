@@ -60,8 +60,9 @@ phone for approval and is denied if there is no answer.
 | Run asks nothing, or the allowlist warning appears | Folder not trusted in Claude Code | Open the folder once and accept the trust prompt |
 | Bot suggests the wrong next task | Status column not updated after a task | Set the Status in the table and commit it with the task |
 
-## Known gap (follow-up)
+## What the bot reads
 
-The parser reads `#`, `Task`, `Model`, `Effort`, `Advisor`, `Prompt id` and `Depends`. It does not
-read `Task id` or `Status` yet. Task 13 (button menus) reads Status, so until then Status is only for
-humans and Proactive is the live source.
+The parser reads `#`, `Task`, `Model`, `Effort`, `Advisor`, `Prompt id`, `Depends` and `Status`
+(`todo`, `in progress`, `review`, `done`, `blocked`). `Status` and `Depends` drive the menu icons and
+`next`. `Task id` is not read; it is for the project's own workflow. Proactive stays the source of
+truth, so keep Status in step with it.

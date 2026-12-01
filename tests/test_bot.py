@@ -17,38 +17,6 @@ from ctc.db import DB_FILE, NewJob, Store
 from ctc.notifier import Redactor
 from ctc.runner import RunOutcome, TaskResult
 
-
-@pytest.fixture
-def blocking_run():
-    """A runner that waits until the test releases it (or the job is cancelled)."""
-    release = asyncio.Event()
-    specs = []
-
-    async def run(spec, *, cancel=None, on_event=None, **kwargs):
-        specs.append(spec)
-        on_event(
-            {
-                "type": "assistant",
-                "message": {
-                    "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]
-                },
-            }
-        )
-        waiters = [asyncio.ensure_future(release.wait()), asyncio.ensure_future(cancel.wait())]
-        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-        for waiter in waiters:
-            waiter.cancel()
-        if cancel.is_set():
-            return RunOutcome(
-                kind="cancelled", result=None, reason="cancelled", session_id=spec.session_id
-            )
-        result = TaskResult(status="DONE", summary="ok")
-        return RunOutcome(kind="result", result=result, reason="ok", session_id=spec.session_id)
-
-    run.release, run.specs = release, specs
-    return run
-
-
 # --- parsing ------------------------------------------------------------------------------------
 
 
@@ -63,7 +31,7 @@ def blocking_run():
         ("ping", Command("ping")),
         ("  Ping ", Command("ping")),
         ("/help@ctc_bot", Command("help")),
-        ("/start abc", Command("help")),
+        ("/start abc", Command("start")),
         ("STATUS", Command("status")),
         ("run demo 8", Command("run", "demo", (8,))),
         ("/projects", Command("projects")),

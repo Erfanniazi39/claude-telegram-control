@@ -25,6 +25,7 @@ from pathlib import Path
 from ctc.answers import fresh_prompt, resume_prompt
 from ctc.approvals import Approvals
 from ctc.db import PAUSING, WAITING, Chain, Finish, Job, Store
+from ctc.menus import outcome_buttons, start_buttons
 from ctc.notifier import (
     Notifier,
     format_clock,
@@ -378,7 +379,8 @@ class Worker:
                 job.id, Finish(status="FAILED", reason=project[:200])
             )
             await self.notifier.send(
-                f"⛔ {job_label(job)} could not run — {project}" + self._follow_up(finished, chain)
+                f"⛔ {job_label(job)} could not run — {project}" + self._follow_up(finished, chain),
+                buttons=outcome_buttons(finished, chain),
             )
             return
 
@@ -400,7 +402,7 @@ class Worker:
             start = start_message(job.project, job.task, job.model, job.effort)
             if current.chain_size > 1:
                 start += f" · chain {job.chain_id} ({job.position + 1}/{current.chain_size})"
-            await self.notifier.send(start)
+            await self.notifier.send(start, buttons=start_buttons(job))
 
         def on_event(event: dict) -> None:
             kind = event.get("type")
@@ -438,7 +440,8 @@ class Worker:
             finish = Finish(status="FAILED", reason=f"internal error: {type(exc).__name__}")
             finished, chain = self.store.finish_job(job.id, finish)
             await self.notifier.send(
-                f"⛔ {job_label(job)} failed — {finish.reason}" + self._follow_up(finished, chain)
+                f"⛔ {job_label(job)} failed — {finish.reason}" + self._follow_up(finished, chain),
+                buttons=outcome_buttons(finished, chain),
             )
             return
 
@@ -575,11 +578,13 @@ class Worker:
                 f"⚠️ {job_label(job)}: the old session was gone, so this was a fresh run with your"
                 f" questions and answers.\n{text}"
             )
+        buttons = outcome_buttons(finished, chain)
         if finished.status == "REVIEW":
             track = (finished.id, finished.review_round)
-            self.store.record_messages(await self.notifier.send_tracked(text, track), finished)
+            ids = await self.notifier.send_tracked(text, track, buttons=buttons)
+            self.store.record_messages(ids, finished)
         else:
-            await self.notifier.send(text)
+            await self.notifier.send(text, buttons=buttons)
 
     # --- usage windows (§7.1) -------------------------------------------------------------------
 

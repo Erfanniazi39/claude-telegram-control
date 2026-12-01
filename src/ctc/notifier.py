@@ -18,7 +18,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    ReplyKeyboardMarkup,
+)
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from ctc.runner import RunOutcome, redact
@@ -30,6 +36,9 @@ QUESTION_MAX = 500
 SEND_ATTEMPTS = 3
 OUTBOX_RETRY_S = 30.0  # how often queued messages are retried while Telegram is unreachable
 LATE_S = 120  # a queued message delivered this much later says when it was written
+
+Rows = list[list[tuple[str, str]]]  # inline buttons: rows of (label, callback data)
+Markup = InlineKeyboardMarkup | ReplyKeyboardMarkup
 
 # --- redaction ----------------------------------------------------------------------------------
 
@@ -322,18 +331,50 @@ class Notifier:
         """Messages waiting in the outbox."""
         return self._outbox.outbox_size() if self._outbox is not None else 0
 
-    async def send(self, text: str) -> bool:
-        """True if every part arrived now (False also when it was queued for later)."""
-        _, ok = await self._deliver(text, None)
+    async def send(
+        self,
+        text: str,
+        *,
+        buttons: Rows | None = None,
+        keyboard: list[list[str]] | None = None,
+    ) -> bool:
+        """True if every part arrived now (False also when it was queued for later). `buttons`
+        (inline) or `keyboard` (the persistent reply keyboard) go on the last part; a part that
+        has to wait in the outbox loses them (a button tapped hours later is worse than none)."""
+        markup: Markup | None = None
+        if buttons:
+            markup = self._inline(buttons)
+        elif keyboard:
+            markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True, is_persistent=True)
+        _, ok = await self._deliver(text, None, markup)
         return ok
 
-    async def send_tracked(self, text: str, track: tuple[int, int] | None = None) -> list[int]:
+    async def send_tracked(
+        self,
+        text: str,
+        track: tuple[int, int] | None = None,
+        *,
+        buttons: Rows | None = None,
+    ) -> list[int]:
         """Like `send`, but returns the ids of the messages that arrived (for reply mapping).
         `track` = (job id, question round): parts that are queued get mapped when delivered."""
-        ids, _ = await self._deliver(text, track)
+        ids, _ = await self._deliver(text, track, self._inline(buttons) if buttons else None)
         return ids
 
-    async def _deliver(self, text: str, track: tuple[int, int] | None) -> tuple[list[int], bool]:
+    def _inline(self, rows: Rows) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(self.redactor(label), callback_data=data)
+                    for label, data in row
+                ]
+                for row in rows
+            ]
+        )
+
+    async def _deliver(
+        self, text: str, track: tuple[int, int] | None, markup: Markup | None = None
+    ) -> tuple[list[int], bool]:
         chunks = split_message(self.redactor(text))
         ids: list[int] = []
         ok = True
@@ -341,7 +382,8 @@ class Notifier:
             if self.pending:  # older messages wait: stay behind them
                 self._queue(chunks[index:], track)
                 return ids, False
-            message_id, retryable = await self._send_chunk(chunk)
+            last = markup if index == len(chunks) - 1 else None
+            message_id, retryable = await self._send_chunk(chunk, reply_markup=last)
             if message_id is not None:
                 ids.append(message_id)
                 continue
@@ -351,7 +393,7 @@ class Notifier:
                 return ids, False
         return ids, ok
 
-    async def send_buttons(self, text: str, rows: list[list[tuple[str, str]]]) -> int | None:
+    async def send_buttons(self, text: str, rows: Rows) -> int | None:
         """One message with inline buttons, rows of (label, callback data). Not queued in the
         outbox (a button tapped hours later is worse than none): returns None if it can't be
         sent now. Text beyond one message is cut."""
@@ -359,17 +401,11 @@ class Notifier:
         chunk = chunks[0] if chunks else "…"
         if len(chunks) > 1:
             chunk += "\n…"
-        markup = InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(label, callback_data=data) for label, data in row]
-                for row in rows
-            ]
-        )
-        message_id, _ = await self._send_chunk(chunk, reply_markup=markup)
+        message_id, _ = await self._send_chunk(chunk, reply_markup=self._inline(rows))
         return message_id
 
-    async def edit(self, message_id: int, text: str) -> bool:
-        """Replace a message's text; its inline buttons go away. Never raises."""
+    async def edit(self, message_id: int, text: str, rows: Rows | None = None) -> bool:
+        """Replace a message's text and inline buttons (none: they go away). Never raises."""
         chunks = split_message(self.redactor(text))
         try:
             await self._bot.edit_message_text(
@@ -377,11 +413,22 @@ class Notifier:
                 chat_id=self._chat_id,
                 message_id=message_id,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
+                reply_markup=self._inline(rows) if rows else None,
             )
         except TelegramError as exc:
+            if "not modified" in str(exc).lower():  # a refresh with nothing new
+                return True
             log.warning("edit failed: %s", type(exc).__name__)
             return False
         return True
+
+    async def remove_buttons(self, message_id: int) -> None:
+        """Take the inline buttons off a message, keeping its text. Never raises."""
+        try:
+            await self._bot.edit_message_reply_markup(chat_id=self._chat_id, message_id=message_id)
+        except TelegramError as exc:
+            if "not modified" not in str(exc).lower():
+                log.warning("removing buttons failed: %s", type(exc).__name__)
 
     def _queue(self, chunks: list[str], track: tuple[int, int] | None) -> None:
         assert self._outbox is not None
@@ -442,7 +489,7 @@ class Notifier:
     # --- one message part -----------------------------------------------------------------------
 
     async def _send_chunk(
-        self, chunk: str, reply_markup: InlineKeyboardMarkup | None = None
+        self, chunk: str, reply_markup: Markup | None = None
     ) -> tuple[int | None, bool]:
         """(message id or None, whether a later try could work)."""
         timed_out = False
