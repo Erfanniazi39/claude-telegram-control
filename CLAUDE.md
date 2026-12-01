@@ -59,7 +59,7 @@ Design: Proactive vault note "CTC · Architecture & Plan" (and `docs/architectur
 | 11 | P4: Watchdog & evening digest | Sonnet | low | – | cmx1ij9yv009u4dqgwmeci8d9 | cmx1igrok007x4dqgc6i1hxj4 | 09 | done |
 | 12 | P4: New-project onboarding docs & templates | Haiku | low | – | cmx1ijajw00a04dqggphva4pt | cmx1igs9q00804dqg0ryrg0em | 09 | done |
 | 13 | P5: Button menus | Sonnet | medium | Opus | cmx1xyn1400dv4dqgbzcowpea | cmx1xz16400e24dqgkbz79zpq | 11, 12 | done |
-| 14 | P5: Polish & follow-ups | Sonnet | low | – | cmx4h1e9n02im4dqgs4ies16g | cmx4h1j8b02it4dqgi9fsrbv0 | 13 | review |
+| 14 | P5: Polish & follow-ups | Sonnet | low | – | cmx4h1e9n02im4dqgs4ies16g | cmx4h1j8b02it4dqgi9fsrbv0 | 13 | done |
 
 Pro usage: don't run two Opus·high tasks (02, 06, 08, 10) in the same 5-hour window.
 
