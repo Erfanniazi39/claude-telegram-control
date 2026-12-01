@@ -9,7 +9,7 @@ Design: Proactive vault note "CTC · Architecture & Plan" (and `docs/architectur
 |---|---|
 | Tracker | Proactive project "Claude Telegram Control" (id `cmx1ib9xu006v4dqgwvka1gv2`) |
 | Current status | "📍 Project State" block at the top of the project description |
-| Task prompts | Proactive knowledge prompts "01 · …" to "14 · …" (ids in the table below) |
+| Task prompts | Proactive knowledge prompts "01 · …" to "15 · …" (ids in the table below) |
 | Design, protocol, setup | Vault category "Claude Telegram Control" (notes titled "CTC · …") |
 | Decisions | `docs/decisions.md` (D48 on); D1–D47 in the vault note "CTC · Decisions Log" |
 | Task results | 📋 Report section inside each Proactive task |
@@ -60,6 +60,7 @@ Design: Proactive vault note "CTC · Architecture & Plan" (and `docs/architectur
 | 12 | P4: New-project onboarding docs & templates | Haiku | low | – | cmx1ijajw00a04dqggphva4pt | cmx1igs9q00804dqg0ryrg0em | 09 | done |
 | 13 | P5: Button menus | Sonnet | medium | Opus | cmx1xyn1400dv4dqgbzcowpea | cmx1xz16400e24dqgkbz79zpq | 11, 12 | done |
 | 14 | P5: Polish & follow-ups | Sonnet | low | – | cmx4h1e9n02im4dqgs4ies16g | cmx4h1j8b02it4dqgi9fsrbv0 | 13 | done |
+| 15 | P5: Token & usage per task | Sonnet | medium | – | cmx4i9gsl02r44dqg9f8dh5ri | cmx4i9n7k02rb4dqgfl45vx4e | 14 | todo |
 
 Pro usage: don't run two Opus·high tasks (02, 06, 08, 10) in the same 5-hour window.
 
