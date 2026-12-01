@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import subprocess
+from datetime import datetime
 
 import pytest
 from harness import OWNER, TOKEN, FakeClock, Harness, arg
@@ -16,6 +17,7 @@ from ctc.config import Settings
 from ctc.db import DB_FILE, NewJob, Store
 from ctc.notifier import Redactor
 from ctc.runner import RunOutcome, TaskResult
+from ctc.worker import RATE_KEY
 
 # --- parsing ------------------------------------------------------------------------------------
 
@@ -205,7 +207,7 @@ async def test_startup_says_hello_and_creates_the_database(make_harness, tmp_pat
 
 
 async def test_run_end_to_end_with_fake_cli(make_harness):
-    harness = await make_harness()
+    harness = await make_harness(clock=FakeClock())
     await harness.say("run d 3")
     await harness.settle()
     assert harness.sent[0] == "▶️ demo · Task 03 · Sonnet · medium"
@@ -312,7 +314,7 @@ async def test_project_removed_while_queued_fails_the_job(make_harness, blocking
 
 
 async def test_chain_of_three_all_done(make_harness):
-    harness = await make_harness()
+    harness = await make_harness(clock=FakeClock())
     await harness.say("run demo 1-3")
     await harness.settle()
     assert harness.sent[0] == "📥 Chain 1: demo 01 → 02 → 03 (3 tasks)"
@@ -622,7 +624,7 @@ async def test_a_stored_rejected_window_stops_a_new_job_before_it_starts(make_ha
 
 async def test_usage_warning_is_sent_once_per_reset_period(make_harness, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "usage_warning")
-    harness = await make_harness()
+    harness = await make_harness(clock=FakeClock())
     await harness.say("run demo 1")
     await harness.settle()
     await harness.say("run demo 2")
@@ -818,6 +820,7 @@ async def test_next_runs_the_task_after_the_last_done_one(make_harness, monkeypa
     assert arg(harness.launches()[-1], "-p") == "run task 03"
     await harness.say("next demo")
     assert harness.sent[-1] == "⏳ demo · Task 03 is already review (chain 3). Send: continue 3"
+    assert list(harness.buttons(harness.message_id())) == ["🔁 Continue", "⏭ Skip"]
 
 
 # --- trust warning ------------------------------------------------------------------------------
@@ -1185,3 +1188,32 @@ def test_logging_never_contains_the_token(capsys):
     finally:
         root.handlers[:] = handlers
         root.setLevel(level)
+
+
+async def test_an_expired_or_undated_usage_figure_is_not_shown_as_current(make_harness):
+    clock = FakeClock()
+    harness = await make_harness(clock=clock)
+    seen = int(datetime(2026, 11, 29, 12).timestamp())
+    harness.bot.store.set_kv(
+        RATE_KEY,
+        {
+            "seven_day": {"resetsAt": clock.t - 1, "utilization": 0.91, "seenAt": seen},
+            "five_hour": {"resetsAt": None, "utilization": 0.2, "seenAt": seen},
+        },
+    )
+    await harness.say("status")
+    assert "Usage: 7-day reset · 5-hour 20% · as of 29 Nov" in harness.sent[-1]
+    assert "91%" not in harness.bot.digest_now()
+
+
+async def test_continue_button_on_an_already_blocked_refusal(make_harness, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "review")
+    harness = await make_harness()
+    await harness.say("run demo 3")
+    await harness.settle()
+    monkeypatch.delenv("FAKE_CLAUDE_SCENARIO")
+    await harness.say("next demo")
+    refusal = harness.message_id()
+    await harness.press(harness.buttons(refusal)["⏭ Skip"], refusal)
+    assert harness.statuses() == ["CANCELLED"] and harness.chain_status() == "DONE"
+    assert harness.buttons(refusal) == {}

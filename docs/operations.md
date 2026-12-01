@@ -43,15 +43,30 @@ resumes its session at the next start. Messages sent to the bot while it is offl
 
 `ctc-ping.timer` checks the service every 5 minutes and, after two failed checks in a row, sends one
 ⚠️ through the Bot API with curl. It reads the token from `~/.config/ctc/.env` (passed to curl on
-stdin, not on its command line). Add an `HTTPS_PROXY=` line there if you need a proxy.
+stdin, not on its command line). Behind a proxy, uncomment the `Environment=HTTPS_PROXY=` line in
+`ctc-ping.service` (or add an `HTTPS_PROXY=` line to the env file, which wins).
+
+The unit runs a copy of the script outside the repo, so the alert still works when the project's
+drive isn't mounted. Copy it again whenever `deploy/ctc-ping.sh` changes.
 
 ```bash
+mkdir -p ~/.local/bin && cp deploy/ctc-ping.sh ~/.local/bin/ctc-ping.sh
 cp deploy/ctc-ping.service deploy/ctc-ping.timer ~/.config/systemd/user/
-# edit the path in ctc-ping.service
+# behind a proxy: edit the Environment= line in ~/.config/systemd/user/ctc-ping.service
 systemctl --user daemon-reload && systemctl --user enable --now ctc-ping.timer
 ```
 
 It also alerts when you stop the bot on purpose: `systemctl --user stop ctc-ping.timer` first.
+
+## Project on a removable or NTFS drive
+
+If the repo lives on a drive that is not mounted at boot, `ctc.service` fails with
+`status=200/CHDIR`. Mount it from `/etc/fstab`, with `nofail` so a missing drive doesn't stop the
+boot (placeholders; find the UUID with `lsblk -f`):
+
+```
+UUID=<drive-uuid>  /path/to/mountpoint  <fstype>  defaults,nofail,uid=<uid>,gid=<gid>  0  0
+```
 
 ## Logs
 

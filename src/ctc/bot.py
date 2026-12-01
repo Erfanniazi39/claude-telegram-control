@@ -14,6 +14,7 @@ import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 from telegram import BotCommand, Update
@@ -273,6 +274,12 @@ def _as_shown(project: Project, board: menus.Board, numbers: list[int]) -> tuple
         for v in views
     )
     return rows, tuple(board.warnings(numbers))
+
+
+class Reply(str):
+    """A text reply that may carry one row of inline buttons."""
+
+    buttons: list[tuple[str, str]] = []
 
 
 class CtcBot:
@@ -553,7 +560,8 @@ class CtcBot:
                 return
             reply = self.handle(command, " ".join(message.text.split()))
         if reply:
-            await self.notifier.send(reply)
+            buttons = reply.buttons if isinstance(reply, Reply) else []
+            await self.notifier.send(reply, buttons=[buttons] if buttons else None)
 
     def handle(self, command: Command, text: str) -> str | None:
         """Synchronous on purpose: nothing can slip in between a check and the write after it."""
@@ -744,10 +752,19 @@ class CtcBot:
             self.store.latest_status_by_task(project.name),
         )
 
-    @staticmethod
-    def _already(job: Job) -> str:
+    def _already(self, job: Job) -> Reply:
         hint = f" Send: continue {job.chain_id}" if job.status in PAUSING else ""
-        return f"⏳ {job_label(job)} is already {job.status.lower()} (chain {job.chain_id}).{hint}"
+        reply = Reply(
+            f"⏳ {job_label(job)} is already {job.status.lower()} (chain {job.chain_id}).{hint}"
+        )
+        # The same callbacks as under a ❓ or ⛔ message, so `_paused_tap` checks the state.
+        if job.status in PAUSING and self.store.chain(job.chain_id).status == "PAUSED":
+            mark = (job.id, job.finished_at or 0)
+            reply.buttons = [
+                ("🔁 Continue", menus.encode("co", *mark)),
+                ("⏭ Skip", menus.encode("sk", *mark)),
+            ]
+        return reply
 
     def clear(self) -> str:
         jobs, chains = self.store.clear()
@@ -1093,6 +1110,7 @@ class CtcBot:
         candidate = board.next()
         notes: list[str] = []
         problem = ""
+        extra: list[tuple[str, str]] = []
         numbers: list[int] = []
         if verb == "ne":
             if not board.knows_nothing:
@@ -1103,19 +1121,20 @@ class CtcBot:
             problem = board.no_next(name)
         elif candidate.live is not None:
             problem = self._already(candidate.live)
+            extra = problem.buttons
         else:
             numbers = [candidate.number]
         if verb == "rn":
             await self.notifier.remove_buttons(message_id)
             if problem:
-                await self._new_message(menus.with_back(problem, back))
+                await self._new_message(menus.with_back(problem, back, *extra))
                 return ""
             sent = await self.notifier.send_buttons(f"{name}…", [[("⬅️ Back", back)]])
             if sent is None:
                 return "Couldn't send the confirmation."
             message_id = sent
         elif problem:
-            await self._show(message_id, menus.with_back(problem, back))
+            await self._show(message_id, menus.with_back(problem, back, *extra))
             return ""
         await self._ask_confirm(message_id, project, board, numbers, back, notes)
         return ""
@@ -1301,11 +1320,21 @@ class CtcBot:
         windows = self.store.get_kv(RATE_KEY)
         if not isinstance(windows, dict):
             return None
+        now = self.store.now()
         parts = []
         for name, window in windows.items():
             utilization = window.get("utilization") if isinstance(window, dict) else None
-            if isinstance(utilization, int | float):
-                parts.append(f"{WINDOW_NAMES.get(name, name)} {round(utilization * 100)}%")
+            if not isinstance(utilization, int | float):
+                continue
+            label = WINDOW_NAMES.get(name, name)
+            reset, seen = window.get("resetsAt"), window.get("seenAt")
+            if isinstance(reset, int | float) and reset <= now:
+                parts.append(f"{label} reset")  # the stored figure belongs to the old period
+                continue
+            part = f"{label} {round(utilization * 100)}%"
+            if not isinstance(reset, int | float) and isinstance(seen, int | float):
+                part += f" · as of {datetime.fromtimestamp(seen).astimezone():%-d %b}"
+            parts.append(part)
         return "Usage: " + " · ".join(parts) if parts else None
 
     def _paused_lines(self) -> list[str]:

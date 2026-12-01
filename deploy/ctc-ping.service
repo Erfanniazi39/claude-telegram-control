@@ -1,7 +1,11 @@
-# systemd *user* unit, started by ctc-ping.timer. Replace /path/to/claude-telegram-control.
+# systemd *user* unit, started by ctc-ping.timer.
+# The script runs from a copy outside the repo, so it still alerts when the project's drive isn't
+# mounted: cp deploy/ctc-ping.sh ~/.local/bin/ctc-ping.sh (again after the script changes).
 [Unit]
 Description=Alert if Claude Telegram Control is down
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh /path/to/claude-telegram-control/deploy/ctc-ping.sh
+ExecStart=/bin/sh %h/.local/bin/ctc-ping.sh
+# Behind a proxy? Set it here, like in ctc.service (an HTTPS_PROXY= line in the env file also works):
+# Environment=HTTPS_PROXY=http://127.0.0.1:<port>

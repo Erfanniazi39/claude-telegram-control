@@ -606,6 +606,7 @@ class Worker:
         warnings = []
         for name, window in windows.items():
             entry = {k: window.get(k) for k in ("status", "resetsAt", "utilization")}
+            entry["seenAt"] = self.store.now()
             stored[name] = entry
             utilization = entry["utilization"]
             high = isinstance(utilization, int | float) and utilization >= WARN_UTILIZATION
